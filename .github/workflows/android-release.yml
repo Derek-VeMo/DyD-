@@ -64,8 +64,12 @@ jobs:
             echo "Using committed debug.keystore.base64..."
             tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
             echo "USE_RELEASE=false" >> "$GITHUB_ENV"
+          elif [ -f .github/pulso-debug-cert.txt ]; then
+            echo "Using persistent .github/pulso-debug-cert.txt..."
+            tr -d '[:space:]' < .github/pulso-debug-cert.txt | base64 --decode > debug.keystore
+            echo "USE_RELEASE=false" >> "$GITHUB_ENV"
           else
-            echo "Error: No persistent keystore found. Commit debug.keystore.base64 or set KEYSTORE_BASE64 / DEBUG_KEYSTORE_BASE64 secrets. Refusing to generate a random key that breaks app updates."
+            echo "Error: No persistent keystore found. Commit .github/pulso-debug-cert.txt or set KEYSTORE_BASE64 / DEBUG_KEYSTORE_BASE64 secrets. Refusing to generate a random key that breaks app updates."
             exit 1
           fi
 
