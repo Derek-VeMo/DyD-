@@ -1,0 +1,141 @@
+<resources>
+    <string name="app_name">Pulso Media</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Inicio</string>
+    <string name="nav_queue">Cola</string>
+    <string name="nav_library">Biblioteca</string>
+    <string name="nav_settings">Ajustes</string>
+
+    <!-- Quick Actions & Home -->
+    <string name="hero_badge">ESTUDIO HD • MP3 320K</string>
+    <string name="hero_title">Descarga sin fricción.</string>
+    <string name="hero_subtitle">Comparte desde YouTube o pega un enlace para elegir resolución, audio MP3, subtítulos o pista doblada.</string>
+    <string name="url_input_placeholder">Pega un enlace de YouTube, playlist o directo…</string>
+    <string name="url_paste_action">Pegar</string>
+    <string name="url_analyze_action">Analizar enlace</string>
+    <string name="quick_mp3_fab">Extraer MP3</string>
+    <string name="quick_mp3_title">Extracción rápida a MP3</string>
+    <string name="quick_mp3_subtitle">Preconfigurado en %1$d kbps de alta calidad</string>
+    <string name="quick_mp3_submit">Extraer audio ahora</string>
+    <string name="server_status_online">Servidor conectado</string>
+    <string name="server_status_offline">Modo vista previa (oEmbed)</string>
+    <string name="server_status_hint">Conecta tu servidor backend en Ajustes para descargar y convertir archivos reales.</string>
+
+    <!-- Home Capabilities -->
+    <string name="section_capabilities">Modos compatibles</string>
+    <string name="cap_hd_title">Video HD</string>
+    <string name="cap_hd_desc">Hasta 4K • %1$s por defecto</string>
+    <string name="cap_mp3_title">Audio MP3</string>
+    <string name="cap_mp3_desc">Rápido • %1$d kbps</string>
+    <string name="cap_playlist_title">Listas</string>
+    <string name="cap_playlist_desc">Cola por lotes</string>
+    <string name="cap_live_title">En vivo</string>
+    <string name="cap_live_desc">DVR o borde actual</string>
+    <string name="section_recent">Actividad reciente</string>
+    <string name="action_see_all">Ver todo</string>
+    <string name="empty_home_title">Listo para tu primer enlace</string>
+    <string name="empty_home_desc">Toca Compartir en YouTube y elige Pulso Media, o pega una URL arriba.</string>
+
+    <!-- Download Config Sheet -->
+    <string name="sheet_title">Configurar descarga</string>
+    <string name="sheet_mode_video">Video HD</string>
+    <string name="sheet_mode_audio">Solo Audio</string>
+    <string name="sheet_resolution">Resolución de video</string>
+    <string name="sheet_bitrate">Bitrate de audio</string>
+    <string name="sheet_subtitles">Incluir subtítulos</string>
+    <string name="sheet_subtitle_lang">Idioma de subtítulos</string>
+    <string name="sheet_subtitle_embed">Incrustar en archivo (vs. .srt externo)</string>
+    <string name="sheet_dubbed_audio">Pista de audio / doblaje</string>
+    <string name="sheet_live_badge">EN VIVO</string>
+    <string name="sheet_live_mode">Modo de captura en directo</string>
+    <string name="sheet_live_dvr">Desde el inicio (DVR)</string>
+    <string name="sheet_live_edge">Desde el momento actual</string>
+    <string name="sheet_playlist_header">Lista de reproducción (%1$d elementos)</string>
+    <string name="sheet_select_all">Todo</string>
+    <string name="sheet_invert">Invertir</string>
+    <string name="sheet_members_badge">Solo para miembros</string>
+    <string name="sheet_members_notice">YouTube exige una cuenta con membresía activa en sus servidores para acceder a este contenido. No se puede descargar sin autenticación y se omitirá automáticamente.</string>
+    <string name="sheet_preview_only_notice">Vista previa cargada mediante YouTube oEmbed. Configura tu servidor backend en Ajustes para procesar y descargar el archivo real.</string>
+    <string name="sheet_download_btn">Añadir a la cola</string>
+    <string name="sheet_download_playlist_btn">Encolar %1$d disponibles</string>
+    <string name="sheet_download_mp3_btn">Extraer MP3 (%1$d kbps)</string>
+
+    <!-- Queue & Library -->
+    <string name="queue_title">Cola de descargas</string>
+    <string name="queue_filter_all">Todas</string>
+    <string name="queue_filter_active">Activas</string>
+    <string name="queue_filter_paused">En espera</string>
+    <string name="queue_filter_issues">Avisos</string>
+    <string name="empty_queue_title">Sin descargas activas</string>
+    <string name="empty_queue_desc">Las tareas enviadas desde Inicio o desde Compartir aparecerán aquí.</string>
+    <string name="library_title">Biblioteca</string>
+    <string name="library_filter_all">Todo</string>
+    <string name="library_filter_video">Videos</string>
+    <string name="library_filter_audio">Audio MP3</string>
+    <string name="empty_library_title">Tu biblioteca está vacía</string>
+    <string name="empty_library_desc">Aquí encontrarás los videos HD y MP3 completados para abrir o compartir.</string>
+
+    <!-- Statuses -->
+    <string name="status_queued">En cola</string>
+    <string name="status_analyzing">Analizando</string>
+    <string name="status_downloading">Descargando</string>
+    <string name="status_converting">Convirtiendo</string>
+    <string name="status_completed">Completado</string>
+    <string name="status_failed">Error</string>
+    <string name="status_members_only">Solo para miembros</string>
+    <string name="status_cancelled">Cancelado</string>
+
+    <!-- Actions -->
+    <string name="action_cancel">Cancelar</string>
+    <string name="action_retry">Reintentar</string>
+    <string name="action_delete">Eliminar</string>
+    <string name="action_open">Abrir</string>
+    <string name="action_share">Compartir</string>
+    <string name="action_close">Cerrar</string>
+    <string name="action_save">Guardar</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Ajustes</string>
+    <string name="settings_section_defaults">Calidad predeterminada</string>
+    <string name="settings_default_resolution">Resolución de video por defecto</string>
+    <string name="settings_default_bitrate">Bitrate MP3 por defecto</string>
+    <string name="settings_default_subtitles">Activar subtítulos automáticamente</string>
+    <string name="settings_subtitle_lang">Idioma de subtítulos</string>
+    <string name="settings_audio_lang">Idioma de audio preferido</string>
+    <string name="settings_wifi_only">Descargar solo con Wi-Fi</string>
+    <string name="settings_section_server">Servidor de extracción</string>
+    <string name="settings_server_url">URL del servidor backend</string>
+    <string name="settings_server_url_hint">Ej. https://mi-servidor.dominio o http://192.168.1.50:8080</string>
+    <string name="settings_server_test">Probar conexión</string>
+    <string name="settings_server_api_info">Endpoints esperados: GET /api/health, POST /api/info, POST /api/jobs, GET /api/jobs/{id}, GET /api/files/{id}</string>
+    <string name="settings_perf_note">Procesar video, audio MP3, subtítulos y directos en tu servidor mantiene la app ligera, fría y con bajo consumo de batería.</string>
+    <string name="settings_section_updates">Actualizaciones</string>
+    <string name="settings_current_version">Versión instalada</string>
+    <string name="settings_github_repo">Repositorio GitHub (usuario/repo)</string>
+    <string name="settings_github_token">Token GitHub (opcional, repos privados)</string>
+    <string name="settings_check_updates">Buscar actualizaciones</string>
+    <string name="settings_section_policy">Transparencia</string>
+    <string name="settings_members_policy">Pulso Media no elude membresías ni autenticación de YouTube. Los videos exclusivos para miembros se identifican y se omiten de forma segura.</string>
+
+    <!-- Updater Dialogs -->
+    <string name="update_available_title">Nueva versión disponible</string>
+    <string name="update_up_to_date">Ya tienes la versión más reciente.</string>
+    <string name="update_download_btn">Descargar e instalar</string>
+    <string name="update_later_btn">Más tarde</string>
+    <string name="update_downloading">Descargando actualización…</string>
+    <string name="update_verifying">Verificando integridad y firma…</string>
+    <string name="update_permission_title">Permiso requerido</string>
+    <string name="update_permission_desc">Permite que Pulso Media instale actualizaciones desde esta fuente. La instalación se reanudará automáticamente al volver.</string>
+    <string name="update_permission_btn">Abrir Ajustes</string>
+    <string name="update_conflict_title">Conflicto de firma detectado</string>
+    <string name="update_conflict_desc">La actualización es válida, pero fue firmada con una clave distinta a la app instalada. Guarda el APK en Descargas/PulsoMedia, desinstala esta versión una sola vez e instala el nuevo archivo para futuras actualizaciones automáticas.</string>
+    <string name="update_save_downloads">Guardar en Descargas</string>
+    <string name="update_open_app_info">Abrir info de la app</string>
+    <string name="update_saved_ok">APK guardado en Descargas/PulsoMedia</string>
+
+    <!-- Errors -->
+    <string name="error_invalid_url">Ingresa una URL válida de YouTube (video, lista o directo).</string>
+    <string name="error_network">No se pudo conectar. Revisa tu conexión o la URL del servidor.</string>
+    <string name="error_backend_missing">Configura tu servidor backend en Ajustes para iniciar descargas reales.</string>
+</resources>

@@ -1,0 +1,384 @@
+package com.example
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DownloadForOffline
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material.icons.rounded.Audiotrack
+import androidx.compose.material.icons.rounded.DownloadForOffline
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.DownloadTaskEntity
+import com.example.ui.AppTab
+import com.example.ui.MainViewModel
+import com.example.ui.components.DownloadConfigSheet
+import com.example.ui.components.QuickMp3Dialog
+import com.example.ui.components.UpdateDialogs
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.QueueScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.CrimsonContainer
+import com.example.ui.theme.CrimsonCore
+import com.example.ui.theme.CrimsonOnContainer
+import com.example.ui.theme.HairlineBorder
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.PulsoMediaTheme
+import kotlinx.coroutines.flow.collectLatest
+
+private data class NavDestination(
+    val tab: AppTab,
+    val labelRes: Int,
+    val activeIcon: ImageVector,
+    val inactiveIcon: ImageVector,
+    val tag: String
+)
+
+private val NAV_ITEMS = listOf(
+    NavDestination(AppTab.HOME, R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
+    NavDestination(AppTab.QUEUE, R.string.nav_queue, Icons.Rounded.DownloadForOffline, Icons.Outlined.DownloadForOffline, "nav_queue"),
+    NavDestination(AppTab.LIBRARY, R.string.nav_library, Icons.Rounded.VideoLibrary, Icons.Outlined.VideoLibrary, "nav_library"),
+    NavDestination(AppTab.SETTINGS, R.string.nav_settings, Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_settings")
+)
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: MainViewModel by viewModels {
+        val container = (application as PulsoApp).container
+        MainViewModel.Factory(
+            repository = container.mediaRepository,
+            settingsDataStore = container.settingsDataStore,
+            appUpdater = container.appUpdater
+        )
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
+        setContent {
+            PulsoMediaTheme {
+                PulsoRoot(viewModel = viewModel)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppResumed()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            viewModel.handleSharedText(sharedText)
+        }
+    }
+}
+
+@Composable
+private fun PulsoRoot(viewModel: MainViewModel) {
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
+    val tasks by viewModel.tasks.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val urlInput by viewModel.urlInput.collectAsStateWithLifecycle()
+    val isAnalyzing by viewModel.isAnalyzing.collectAsStateWithLifecycle()
+    val activeMediaInfo by viewModel.activeMediaInfo.collectAsStateWithLifecycle()
+    val downloadConfig by viewModel.downloadConfig.collectAsStateWithLifecycle()
+    val showQuickMp3 by viewModel.showQuickMp3Dialog.collectAsStateWithLifecycle()
+    val serverState by viewModel.serverState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collectLatest { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    BackHandler(enabled = selectedTab != AppTab.HOME) {
+        viewModel.selectTab(AppTab.HOME)
+    }
+
+    val openTask: (DownloadTaskEntity) -> Unit = { task ->
+        val uriStr = task.localUri
+        if (!uriStr.isNullOrBlank()) {
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(uriStr), task.mimeType ?: "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(intent)
+            }
+        }
+    }
+
+    val shareTask: (DownloadTaskEntity) -> Unit = { task ->
+        val uriStr = task.localUri
+        val shareIntent = if (!uriStr.isNullOrBlank()) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = task.mimeType ?: "*/*"
+                putExtra(Intent.EXTRA_STREAM, Uri.parse(uriStr))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, task.sourceUrl)
+            }
+        }
+        context.startActivity(Intent.createChooser(shareIntent, task.title))
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg)
+    ) {
+        val useRail = maxWidth >= 700.dp
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = ObsidianBg,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            floatingActionButton = {
+                if (selectedTab != AppTab.SETTINGS) {
+                    ExtendedFloatingActionButton(
+                        onClick = { viewModel.openQuickMp3Dialog() },
+                        containerColor = CrimsonCore,
+                        contentColor = Color.White,
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Audiotrack,
+                                contentDescription = stringResource(R.string.quick_mp3_fab),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = stringResource(R.string.quick_mp3_fab),
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        },
+                        modifier = Modifier.testTag("fab_quick_mp3")
+                    )
+                }
+            },
+            bottomBar = {
+                if (!useRail) {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        tonalElevation = 0.dp
+                    ) {
+                        NAV_ITEMS.forEach { dest ->
+                            val selected = selectedTab == dest.tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(dest.tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
+                                        contentDescription = stringResource(dest.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = CrimsonOnContainer,
+                                    selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                    indicatorColor = CrimsonContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                modifier = Modifier.testTag(dest.tag)
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useRail) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+                    ) {
+                        NAV_ITEMS.forEach { dest ->
+                            val selected = selectedTab == dest.tab
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(dest.tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
+                                        contentDescription = stringResource(dest.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                colors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = CrimsonOnContainer,
+                                    selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                    indicatorColor = CrimsonContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                modifier = Modifier.testTag(dest.tag)
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 760.dp)
+                    ) {
+                        when (selectedTab) {
+                            AppTab.HOME -> HomeScreen(
+                                urlInput = urlInput,
+                                isAnalyzing = isAnalyzing,
+                                settings = settings,
+                                serverState = serverState,
+                                recentTasks = tasks,
+                                onUrlChange = viewModel::updateUrlInput,
+                                onAnalyzeClick = viewModel::analyzeCurrentUrl,
+                                onOpenQuickMp3 = viewModel::openQuickMp3Dialog,
+                                onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
+                                onOpenQueue = { viewModel.selectTab(AppTab.QUEUE) },
+                                onCancelTask = viewModel::cancelTask,
+                                onRetryTask = viewModel::retryTask,
+                                onDeleteTask = viewModel::deleteTask,
+                                onOpenTask = openTask,
+                                onShareTask = shareTask
+                            )
+                            AppTab.QUEUE -> QueueScreen(
+                                tasks = tasks,
+                                onCancelTask = viewModel::cancelTask,
+                                onRetryTask = viewModel::retryTask,
+                                onDeleteTask = viewModel::deleteTask,
+                                onOpenTask = openTask,
+                                onShareTask = shareTask
+                            )
+                            AppTab.LIBRARY -> LibraryScreen(
+                                tasks = tasks,
+                                onDeleteTask = viewModel::deleteTask,
+                                onOpenTask = openTask,
+                                onShareTask = shareTask
+                            )
+                            AppTab.SETTINGS -> SettingsScreen(
+                                settings = settings,
+                                serverState = serverState,
+                                onUpdateSettings = viewModel::updateSettings,
+                                onSaveAndTestBackend = viewModel::saveAndTestBackend,
+                                onCheckUpdates = viewModel::checkForUpdates
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Download Configuration Modal Bottom Sheet
+    activeMediaInfo?.let { info ->
+        DownloadConfigSheet(
+            mediaInfo = info,
+            config = downloadConfig,
+            onConfigChange = viewModel::updateDownloadConfig,
+            onSubmit = viewModel::submitConfiguredDownload,
+            onDismiss = viewModel::dismissConfigSheet
+        )
+    }
+
+    // Fast MP3 Extraction Dialog
+    if (showQuickMp3) {
+        QuickMp3Dialog(
+            defaultBitrateKbps = settings.defaultAudioBitrateKbps,
+            initialUrl = urlInput,
+            onExtract = viewModel::quickExtractMp3,
+            onDismiss = viewModel::dismissQuickMp3Dialog
+        )
+    }
+
+    // Self-Updater Dialogs
+    UpdateDialogs(
+        state = updateState,
+        onStartDownload = viewModel::startUpdateDownload,
+        onOpenInstallPermission = {
+            runCatching { context.startActivity(viewModel.getInstallPermissionIntent()) }
+        },
+        onSaveConflictApk = viewModel::saveConflictApkToDownloads,
+        onOpenAppInfo = {
+            runCatching { context.startActivity(viewModel.getAppInfoIntent()) }
+        },
+        onRetryInstall = viewModel::launchUpdateInstaller,
+        onDismiss = viewModel::dismissUpdateState
+    )
+}

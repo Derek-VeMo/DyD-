@@ -1,0 +1,63 @@
+package com.example.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface DownloadTaskDao {
+    @Query("SELECT * FROM download_tasks ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<DownloadTaskEntity>>
+
+    @Query("SELECT * FROM download_tasks WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): DownloadTaskEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(task: DownloadTaskEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(tasks: List<DownloadTaskEntity>): List<Long>
+
+    @Update
+    suspend fun update(task: DownloadTaskEntity)
+
+    @Query(
+        "UPDATE download_tasks SET status = :status, progress = :progress, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun updateState(
+        id: Long,
+        status: String,
+        progress: Int,
+        errorMessage: String? = null,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        "UPDATE download_tasks SET status = :status, progress = 100, localUri = :localUri, mimeType = :mimeType, fileName = :fileName, sizeBytes = :sizeBytes, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun markCompleted(
+        id: Long,
+        status: String,
+        localUri: String,
+        mimeType: String,
+        fileName: String,
+        sizeBytes: Long,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query("UPDATE download_tasks SET remoteJobId = :jobId, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateRemoteJobId(
+        id: Long,
+        jobId: String,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query("DELETE FROM download_tasks WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM download_tasks WHERE status = 'COMPLETED'")
+    suspend fun clearCompleted()
+}

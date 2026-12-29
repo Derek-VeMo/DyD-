@@ -1,0 +1,426 @@
+package com.example.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.DownloadTaskEntity
+import com.example.data.local.SettingsDataStore
+import com.example.data.model.AppSettings
+import com.example.data.model.Availability
+import com.example.data.model.DownloadConfig
+import com.example.data.model.DownloadFormat
+import com.example.data.model.DownloadStatus
+import com.example.data.model.LiveCaptureMode
+import com.example.data.model.MediaInfo
+import com.example.data.model.MediaKind
+import com.example.data.model.ServerConnectionState
+import com.example.data.model.UpdateInfo
+import com.example.data.model.UpdateState
+import com.example.data.remote.MediaRepository
+import com.example.data.remote.YouTubeUrlParser
+import com.example.data.updater.AppUpdater
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class AppTab {
+    HOME,
+    QUEUE,
+    LIBRARY,
+    SETTINGS
+}
+
+class MainViewModel(
+    private val repository: MediaRepository,
+    private val settingsDataStore: SettingsDataStore,
+    private val appUpdater: AppUpdater
+) : ViewModel() {
+
+    val tasks: StateFlow<List<DownloadTaskEntity>> = repository.tasksFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val settings: StateFlow<AppSettings> = settingsDataStore.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
+
+    private val _selectedTab = MutableStateFlow(AppTab.HOME)
+    val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
+
+    private val _urlInput = MutableStateFlow("")
+    val urlInput: StateFlow<String> = _urlInput.asStateFlow()
+
+    private val _isAnalyzing = MutableStateFlow(false)
+    val isAnalyzing: StateFlow<Boolean> = _isAnalyzing.asStateFlow()
+
+    private val _activeMediaInfo = MutableStateFlow<MediaInfo?>(null)
+    val activeMediaInfo: StateFlow<MediaInfo?> = _activeMediaInfo.asStateFlow()
+
+    private val _downloadConfig = MutableStateFlow(DownloadConfig())
+    val downloadConfig: StateFlow<DownloadConfig> = _downloadConfig.asStateFlow()
+
+    private val _showQuickMp3Dialog = MutableStateFlow(false)
+    val showQuickMp3Dialog: StateFlow<Boolean> = _showQuickMp3Dialog.asStateFlow()
+
+    private val _serverState = MutableStateFlow<ServerConnectionState>(ServerConnectionState.NotConfigured)
+    val serverState: StateFlow<ServerConnectionState> = _serverState.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
+    val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
+
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val events: SharedFlow<String> = _events.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            val initial = settingsDataStore.settingsFlow.first()
+            if (initial.backendBaseUrl.isNotBlank()) {
+                _serverState.value = repository.testBackendConnection(initial.backendBaseUrl)
+            }
+        }
+    }
+
+    fun selectTab(tab: AppTab) {
+        _selectedTab.value = tab
+    }
+
+    fun updateUrlInput(value: String) {
+        _urlInput.value = value
+    }
+
+    fun openQuickMp3Dialog() {
+        _showQuickMp3Dialog.value = true
+    }
+
+    fun dismissQuickMp3Dialog() {
+        _showQuickMp3Dialog.value = false
+    }
+
+    fun handleSharedText(rawText: String?) {
+        val extracted = YouTubeUrlParser.extractFirstUrl(rawText)
+        if (extracted != null) {
+            _urlInput.value = extracted
+            analyzeUrl(extracted, forceAudioMp3 = false)
+        } else if (!rawText.isNullOrBlank()) {
+            emitMessage("El enlace compartido no pertenece a YouTube.")
+        }
+    }
+
+    fun analyzeCurrentUrl() {
+        val extracted = YouTubeUrlParser.extractFirstUrl(_urlInput.value)
+        if (extracted == null) {
+            emitMessage("Ingresa una URL válida de YouTube (video, lista o directo).")
+            return
+        }
+        _urlInput.value = extracted
+        analyzeUrl(extracted, forceAudioMp3 = false)
+    }
+
+    fun analyzeUrl(url: String, forceAudioMp3: Boolean) {
+        if (_isAnalyzing.value) return
+        viewModelScope.launch {
+            _isAnalyzing.value = true
+            val currentSettings = settingsDataStore.settingsFlow.first()
+            val result = repository.fetchMediaInfo(url, currentSettings)
+            _isAnalyzing.value = false
+            result.onSuccess { info ->
+                val defaultSelectedPlaylist = info.playlistEntries
+                    .filter { it.availability == Availability.PUBLIC }
+                    .map { it.id }
+                    .toSet()
+                val preferredTrack = info.audioTracks.firstOrNull {
+                    it.languageCode.equals(currentSettings.preferredAudioLanguage, ignoreCase = true)
+                }?.id ?: info.audioTracks.firstOrNull()?.id ?: "orig"
+
+                _downloadConfig.value = DownloadConfig(
+                    format = if (forceAudioMp3) DownloadFormat.AUDIO_MP3 else DownloadFormat.VIDEO_HD,
+                    resolution = if (currentSettings.defaultResolution in info.availableResolutions) {
+                        currentSettings.defaultResolution
+                    } else {
+                        info.availableResolutions.firstOrNull { it == "720p" }
+                            ?: info.availableResolutions.firstOrNull() ?: "720p"
+                    },
+                    audioBitrateKbps = currentSettings.defaultAudioBitrateKbps,
+                    includeSubtitles = currentSettings.defaultSubtitlesEnabled && !forceAudioMp3,
+                    subtitleLanguage = currentSettings.defaultSubtitleLanguage,
+                    embedSubtitles = true,
+                    audioTrackId = preferredTrack,
+                    liveCaptureMode = LiveCaptureMode.FROM_LIVE_EDGE,
+                    selectedPlaylistIds = defaultSelectedPlaylist
+                )
+                _activeMediaInfo.value = info
+            }.onFailure { err ->
+                emitMessage(err.localizedMessage ?: "No se pudo analizar el enlace.")
+            }
+        }
+    }
+
+    fun quickExtractMp3(rawUrl: String) {
+        val extracted = YouTubeUrlParser.extractFirstUrl(rawUrl)
+        if (extracted == null) {
+            emitMessage("Ingresa una URL válida de YouTube para extraer MP3.")
+            return
+        }
+        _showQuickMp3Dialog.value = false
+        _urlInput.value = extracted
+        viewModelScope.launch {
+            _isAnalyzing.value = true
+            val currentSettings = settingsDataStore.settingsFlow.first()
+            val info = repository.fetchMediaInfo(extracted, currentSettings).getOrNull()
+            _isAnalyzing.value = false
+            if (info == null) {
+                emitMessage("No se pudo obtener la información del video.")
+                return@launch
+            }
+            if (info.availability == Availability.MEMBERS_ONLY) {
+                _activeMediaInfo.value = info
+                emitMessage("Video exclusivo para miembros: requiere cuenta autenticada en YouTube.")
+                return@launch
+            }
+            val task = DownloadTaskEntity(
+                sourceUrl = info.url,
+                title = info.title,
+                channel = info.channel,
+                thumbnailUrl = info.thumbnailUrl,
+                mediaKind = info.kind.name,
+                format = DownloadFormat.AUDIO_MP3.name,
+                qualityLabel = "${currentSettings.defaultAudioBitrateKbps} kbps",
+                audioTrackLabel = "Audio original",
+                status = DownloadStatus.QUEUED.name
+            )
+            val id = repository.enqueueTask(task)
+            _selectedTab.value = AppTab.QUEUE
+            emitMessage("Extracción MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) enviada a la cola.")
+            launch { repository.processDownloadJob(id, currentSettings) }
+        }
+    }
+
+    fun dismissConfigSheet() {
+        _activeMediaInfo.value = null
+    }
+
+    fun updateDownloadConfig(transform: (DownloadConfig) -> DownloadConfig) {
+        _downloadConfig.update(transform)
+    }
+
+    fun submitConfiguredDownload() {
+        val info = _activeMediaInfo.value ?: return
+        val config = _downloadConfig.value
+        if (info.availability == Availability.MEMBERS_ONLY) {
+            emitMessage("No es posible descargar contenido solo para miembros sin autenticación.")
+            return
+        }
+
+        viewModelScope.launch {
+            val currentSettings = settingsDataStore.settingsFlow.first()
+            val trackLabel = info.audioTracks.firstOrNull { it.id == config.audioTrackId }?.label ?: "Audio original"
+            val qualityLabel = if (config.format == DownloadFormat.AUDIO_MP3) {
+                "${config.audioBitrateKbps} kbps"
+            } else {
+                config.resolution
+            }
+            val subLang = if (config.includeSubtitles && config.format == DownloadFormat.VIDEO_HD) {
+                config.subtitleLanguage
+            } else {
+                null
+            }
+            val liveLabel = if (info.kind == MediaKind.LIVE) {
+                if (config.liveCaptureMode == LiveCaptureMode.FROM_START_DVR) "DVR" else "EDGE"
+            } else {
+                null
+            }
+
+            if (info.kind == MediaKind.PLAYLIST && info.playlistEntries.isNotEmpty()) {
+                val selected = info.playlistEntries.filter {
+                    it.id in config.selectedPlaylistIds && it.availability == Availability.PUBLIC
+                }
+                if (selected.isEmpty()) {
+                    emitMessage("Selecciona al menos un video público de la lista.")
+                    return@launch
+                }
+                val skippedMembers = info.playlistEntries.count { it.availability == Availability.MEMBERS_ONLY }
+                val entities = selected.map { entry ->
+                    DownloadTaskEntity(
+                        sourceUrl = entry.url,
+                        title = entry.title,
+                        channel = entry.channel,
+                        thumbnailUrl = entry.thumbnailUrl,
+                        mediaKind = MediaKind.PLAYLIST.name,
+                        format = config.format.name,
+                        qualityLabel = qualityLabel,
+                        subtitleLanguage = subLang,
+                        embedSubtitles = config.embedSubtitles,
+                        audioTrackLabel = trackLabel,
+                        status = DownloadStatus.QUEUED.name
+                    )
+                }
+                val ids = repository.enqueueTasks(entities)
+                _activeMediaInfo.value = null
+                _selectedTab.value = AppTab.QUEUE
+                val skipNote = if (skippedMembers > 0) " ($skippedMembers solo miembros omitidos)" else ""
+                emitMessage("${ids.size} elementos encolados$skipNote.")
+                ids.forEach { taskId ->
+                    launch { repository.processDownloadJob(taskId, currentSettings) }
+                }
+            } else {
+                val task = DownloadTaskEntity(
+                    sourceUrl = info.url,
+                    title = info.title,
+                    channel = info.channel,
+                    thumbnailUrl = info.thumbnailUrl,
+                    mediaKind = info.kind.name,
+                    format = config.format.name,
+                    qualityLabel = qualityLabel,
+                    subtitleLanguage = subLang,
+                    embedSubtitles = config.embedSubtitles,
+                    audioTrackLabel = trackLabel,
+                    liveModeLabel = liveLabel,
+                    status = DownloadStatus.QUEUED.name
+                )
+                val id = repository.enqueueTask(task)
+                _activeMediaInfo.value = null
+                _selectedTab.value = AppTab.QUEUE
+                emitMessage(
+                    if (currentSettings.backendBaseUrl.isBlank()) {
+                        "Añadido a cola. Configura tu servidor backend en Ajustes para descargar el archivo."
+                    } else {
+                        "Descarga enviada a la cola."
+                    }
+                )
+                launch { repository.processDownloadJob(id, currentSettings) }
+            }
+        }
+    }
+
+    fun cancelTask(taskId: Long) {
+        viewModelScope.launch {
+            repository.cancelTask(taskId)
+        }
+    }
+
+    fun retryTask(taskId: Long) {
+        viewModelScope.launch {
+            val currentSettings = settingsDataStore.settingsFlow.first()
+            repository.resetForRetry(taskId)
+            repository.processDownloadJob(taskId, currentSettings)
+        }
+    }
+
+    fun deleteTask(taskId: Long) {
+        viewModelScope.launch {
+            repository.deleteTask(taskId)
+        }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        viewModelScope.launch {
+            settingsDataStore.updateSettings(transform)
+        }
+    }
+
+    fun saveAndTestBackend(url: String) {
+        viewModelScope.launch {
+            val clean = url.trim().trimEnd('/')
+            settingsDataStore.updateSettings { it.copy(backendBaseUrl = clean) }
+            if (clean.isBlank()) {
+                _serverState.value = ServerConnectionState.NotConfigured
+                return@launch
+            }
+            _serverState.value = ServerConnectionState.Checking
+            _serverState.value = repository.testBackendConnection(clean)
+        }
+    }
+
+    fun checkForUpdates() {
+        viewModelScope.launch {
+            val currentSettings = settingsDataStore.settingsFlow.first()
+            _updateState.value = UpdateState.Checking
+            _updateState.value = appUpdater.checkForUpdates(
+                repoInput = currentSettings.githubRepo,
+                token = currentSettings.githubToken
+            )
+        }
+    }
+
+    fun startUpdateDownload(info: UpdateInfo) {
+        viewModelScope.launch {
+            val currentSettings = settingsDataStore.settingsFlow.first()
+            _updateState.value = UpdateState.Downloading(0, info)
+            val resultState = appUpdater.downloadAndVerifyApk(
+                info = info,
+                token = currentSettings.githubToken,
+                onProgress = { pct ->
+                    _updateState.value = UpdateState.Downloading(pct, info)
+                }
+            )
+            _updateState.value = resultState
+            if (resultState is UpdateState.ReadyToInstall) {
+                launchUpdateInstaller(resultState.apkPath)
+            }
+        }
+    }
+
+    fun launchUpdateInstaller(apkPath: String) {
+        appUpdater.launchInstaller(apkPath).onFailure { err ->
+            _updateState.value = UpdateState.Error(err.localizedMessage ?: "No se pudo abrir el instalador.")
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        runCatching {
+            appUpdater.createInstallPermissionIntent()
+        }.getOrNull()
+    }
+
+    fun getInstallPermissionIntent() = appUpdater.createInstallPermissionIntent()
+
+    fun getAppInfoIntent() = appUpdater.createAppInfoIntent()
+
+    fun saveConflictApkToDownloads() {
+        val conflict = _updateState.value as? UpdateState.SignatureConflict ?: return
+        viewModelScope.launch {
+            val fileName = "PulsoMedia-v${conflict.info.versionName}.apk"
+            appUpdater.saveApkToPublicDownloads(conflict.apkPath, fileName)
+                .onSuccess { uriStr ->
+                    _updateState.value = conflict.copy(savedToDownloadsUri = uriStr)
+                    emitMessage("APK guardado en Descargas/PulsoMedia")
+                }
+                .onFailure { err ->
+                    emitMessage(err.localizedMessage ?: "No se pudo guardar el APK.")
+                }
+        }
+    }
+
+    fun onAppResumed() {
+        val state = _updateState.value
+        if (state is UpdateState.AwaitingInstallPermission && appUpdater.canInstallPackages()) {
+            _updateState.value = UpdateState.ReadyToInstall(state.apkPath, state.info)
+            launchUpdateInstaller(state.apkPath)
+        }
+    }
+
+    fun dismissUpdateState() {
+        _updateState.value = UpdateState.Idle
+    }
+
+    private fun emitMessage(message: String) {
+        _events.tryEmit(message)
+    }
+
+    class Factory(
+        private val repository: MediaRepository,
+        private val settingsDataStore: SettingsDataStore,
+        private val appUpdater: AppUpdater
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return MainViewModel(repository, settingsDataStore, appUpdater) as T
+        }
+    }
+}

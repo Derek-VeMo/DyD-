@@ -1,0 +1,6 @@
+{
+  "name": "Pulso Media",
+  "description": "Descargador minimalista de videos HD y audio MP3 320 kbps desde enlaces compartidos, listas y transmisiones en vivo con actualizaciones automáticas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
