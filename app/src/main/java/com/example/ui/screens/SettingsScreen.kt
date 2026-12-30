@@ -45,7 +45,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
@@ -63,9 +65,11 @@ import com.example.ui.theme.StatusWarning
 fun SettingsScreen(
     settings: AppSettings,
     engineStatus: EngineStatus,
+    isUpdatingEngine: Boolean,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onReinitEngine: () -> Unit,
-    onCheckUpdates: () -> Unit
+    onUpdateEngine: () -> Unit,
+    onCheckUpdates: (String, String) -> Unit
 ) {
     var githubRepoDraft by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var githubTokenDraft by remember(settings.githubToken) { mutableStateOf(settings.githubToken) }
@@ -138,22 +142,56 @@ fun SettingsScreen(
                             }
                         }
                     }
-
-                    OutlinedButton(
-                        onClick = onReinitEngine,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("settings_reinit_engine_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Recargar")
-                    }
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                        Button(
+                            onClick = onUpdateEngine,
+                            enabled = !isUpdatingEngine,
+                            colors = ButtonDefaults.buttonColors(containerColor = CrimsonCore, contentColor = Color.White),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_update_engine_btn")
+                        ) {
+                            if (isUpdatingEngine) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Actualizando…", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.SystemUpdate,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Actualizar yt-dlp", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = onReinitEngine,
+                            enabled = !isUpdatingEngine,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("settings_reinit_engine_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Recargar")
+                        }
+                    }
 
                 if (engineStatus is EngineStatus.Error) {
                     Text(
@@ -164,7 +202,7 @@ fun SettingsScreen(
                 }
 
                 Text(
-                    text = "Todas las descargas HD, conversiones a MP3, subtítulos, audio doblado y directos se ejecutan directamente en tu teléfono con tu propia red. No requiere servidores externos.",
+                    text = "Si YouTube muestra error 403, pulsa Actualizar yt-dlp para descargar la última versión del extractor directamente en tu teléfono.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -355,13 +393,7 @@ fun SettingsScreen(
 
                     Button(
                         onClick = {
-                            onUpdateSettings {
-                                it.copy(
-                                    githubRepo = githubRepoDraft,
-                                    githubToken = githubTokenDraft
-                                )
-                            }
-                            onCheckUpdates()
+                            onCheckUpdates(githubRepoDraft, githubTokenDraft)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = CrimsonCore, contentColor = Color.White),
                         modifier = Modifier

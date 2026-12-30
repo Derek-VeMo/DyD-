@@ -33,7 +33,7 @@ class AppUpdater(private val context: Context) {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -47,107 +47,189 @@ class AppUpdater(private val context: Context) {
         get() = File(context.cacheDir, "updates").apply { if (!exists()) mkdirs() }
 
     suspend fun checkForUpdates(repoInput: String, token: String): UpdateState = withContext(Dispatchers.IO) {
-        val repo = repoInput.trim().trim('/')
+        val repo = repoInput.trim()
+            .removePrefix("https://github.com/")
+            .removePrefix("http://github.com/")
+            .trim('/')
+            .removeSuffix(".git")
+
         if (repo.isBlank() || repo == "USUARIO/REPOSITORIO" || !repo.contains("/")) {
             return@withContext UpdateState.Error(
-                "Configura tu repositorio GitHub (ej. usuario/repo) en Ajustes para buscar actualizaciones."
+                "Configura tu repositorio GitHub (ej. Derek-VeMo/DyD-) en Ajustes."
             )
         }
 
-        val info = fetchFromVersionJson(repo, token)
-            ?: fetchFromLatestRelease(repo, token)
-            ?: fetchFromReleasesList(repo, token)
+        val diagnostics = mutableListOf<String>()
+
+        val info = (if (token.isBlank()) fetchFromVersionJson(repo, diagnostics) else null)
+            ?: fetchFromLatestRelease(repo, token, diagnostics)
+            ?: fetchFromReleasesList(repo, token, diagnostics)
             ?: return@withContext UpdateState.Error(
-                "No se encontraron releases compatibles en $repo."
+                buildString {
+                    append("No se encontraron releases compatibles en $repo.")
+                    if (diagnostics.isNotEmpty()) {
+                        append("\nDetalle: ${diagnostics.distinct().take(2).joinToString(" • ")}")
+                    }
+                }
             )
 
-        val currentCode = BuildConfig.VERSION_CODE
-        val currentSha = BuildConfig.BUILD_SHA
-        val isNewerByCode = info.versionCode > currentCode
-        val isDifferentCommitSameOrHigher =
-            info.versionCode == currentCode &&
-                info.buildSha.isNotBlank() &&
-                currentSha != "local" &&
-                !info.buildSha.equals(currentSha, ignoreCase = true)
+        val installedVersionCode = getInstalledVersionCode()
+        val installedVersionName = getInstalledVersionName()
+        val currentSha = BuildConfig.BUILD_SHA.trim()
 
-        if (isNewerByCode || isDifferentCommitSameOrHigher) {
+        val isNewerByCode = info.versionCode > installedVersionCode
+        val isNewerByName = compareVersionNames(info.versionName, installedVersionName) > 0
+        val isDifferentCommit =
+            info.buildSha.isNotBlank() &&
+                currentSha.isNotBlank() &&
+                !currentSha.equals("local", ignoreCase = true) &&
+                !info.buildSha.equals(currentSha, ignoreCase = true) &&
+                !info.buildSha.startsWith(currentSha, ignoreCase = true) &&
+                !currentSha.startsWith(info.buildSha, ignoreCase = true)
+
+        // When running a fresh local build (versionCode=1, sha=local), any CI release is considered newer
+        val isFirstUpgradeFromLocal = installedVersionCode <= 1 && info.versionCode >= 1000
+
+        if (isNewerByCode || isNewerByName || isFirstUpgradeFromLocal || (info.versionCode == installedVersionCode && isDifferentCommit)) {
             UpdateState.Available(info)
         } else {
-            UpdateState.UpToDate("${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_SHA})")
+            val label = if (currentSha.isNotBlank()) "$installedVersionName ($currentSha)" else installedVersionName
+            UpdateState.UpToDate(label)
         }
     }
 
-    private fun fetchFromVersionJson(repo: String, token: String): UpdateInfo? = runCatching {
+    private fun fetchFromVersionJson(
+        repo: String,
+        diagnostics: MutableList<String>
+    ): UpdateInfo? = runCatching {
+        val ts = System.currentTimeMillis()
+        // Do NOT send Accept: application/vnd.github+json to raw download redirect URLs
         val req = Request.Builder()
-            .url("https://github.com/$repo/releases/latest/download/version.json")
-            .applyGitHubHeaders(token)
+            .url("https://github.com/$repo/releases/latest/download/version.json?t=$ts")
+            .header("User-Agent", "PulsoMedia-Android/${BuildConfig.VERSION_NAME}")
+            .header("Cache-Control", "no-cache")
             .build()
         client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return@use null
-            val dto = versionAdapter.fromJson(res.body?.string().orEmpty()) ?: return@use null
-            val apkUrl = dto.apkUrl ?: "https://github.com/$repo/releases/latest/download/app-debug.apk"
+            if (!res.isSuccessful) {
+                diagnostics.add("version.json HTTP ${res.code}")
+                return@use null
+            }
+            val body = res.body?.string().orEmpty()
+            val dto = versionAdapter.fromJson(body) ?: run {
+                diagnostics.add("version.json inválido")
+                return@use null
+            }
+            val apkUrl = dto.apkUrl?.takeIf { it.isNotBlank() }
+                ?: "https://github.com/$repo/releases/latest/download/app-debug.apk"
             UpdateInfo(
                 versionCode = dto.versionCode,
                 versionName = dto.versionName,
                 buildSha = dto.buildSha,
                 apkUrl = apkUrl,
-                releaseNotes = dto.releaseNotes ?: "Nueva versión disponible.",
+                releaseNotes = dto.releaseNotes?.takeIf { it.isNotBlank() } ?: "Nueva versión disponible.",
                 expectedSha256 = dto.sha256,
                 source = "version.json"
             )
         }
+    }.onFailure {
+        diagnostics.add("version.json: ${it.localizedMessage ?: "sin red"}")
     }.getOrNull()
 
-    private fun fetchFromLatestRelease(repo: String, token: String): UpdateInfo? = runCatching {
+    private fun fetchFromLatestRelease(
+        repo: String,
+        token: String,
+        diagnostics: MutableList<String>
+    ): UpdateInfo? = runCatching {
         val req = Request.Builder()
             .url("https://api.github.com/repos/$repo/releases/latest")
-            .applyGitHubHeaders(token)
+            .applyGitHubApiHeaders(token)
             .build()
         client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return@use null
+            if (!res.isSuccessful) {
+                diagnostics.add("latest HTTP ${res.code}")
+                return@use null
+            }
             val json = JSONObject(res.body?.string().orEmpty())
-            parseGitHubReleaseJson(json, repo, "releases/latest")
+            parseGitHubReleaseJson(json, token, "releases/latest")
         }
+    }.onFailure {
+        diagnostics.add("latest: ${it.localizedMessage ?: "sin red"}")
     }.getOrNull()
 
-    private fun fetchFromReleasesList(repo: String, token: String): UpdateInfo? = runCatching {
+    private fun fetchFromReleasesList(
+        repo: String,
+        token: String,
+        diagnostics: MutableList<String>
+    ): UpdateInfo? = runCatching {
         val req = Request.Builder()
             .url("https://api.github.com/repos/$repo/releases?per_page=5")
-            .applyGitHubHeaders(token)
+            .applyGitHubApiHeaders(token)
             .build()
         client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return@use null
+            if (!res.isSuccessful) {
+                diagnostics.add("releases HTTP ${res.code}")
+                return@use null
+            }
             val array = JSONArray(res.body?.string().orEmpty())
             for (i in 0 until array.length()) {
-                val parsed = parseGitHubReleaseJson(array.getJSONObject(i), repo, "releases?per_page=5")
+                val release = array.getJSONObject(i)
+                if (release.optBoolean("draft", false)) continue
+                val parsed = parseGitHubReleaseJson(release, token, "releases?per_page=5")
                 if (parsed != null) return@use parsed
             }
             null
         }
+    }.onFailure {
+        diagnostics.add("releases: ${it.localizedMessage ?: "sin red"}")
     }.getOrNull()
 
-    private fun parseGitHubReleaseJson(json: JSONObject, repo: String, source: String): UpdateInfo? {
+    private fun parseGitHubReleaseJson(json: JSONObject, token: String, source: String): UpdateInfo? {
         val tagName = json.optString("tag_name")
         val body = json.optString("body").ifBlank { "Actualización disponible en GitHub." }
         val assets = json.optJSONArray("assets") ?: return null
+
         var apkUrl: String? = null
+        var apkApiUrl: String? = null
         var versionJsonUrl: String? = null
+        var versionJsonApiUrl: String? = null
 
         for (i in 0 until assets.length()) {
             val asset = assets.getJSONObject(i)
             val name = asset.optString("name")
             val dlUrl = asset.optString("browser_download_url")
+            val apiUrl = asset.optString("url")
             if (name.equals("version.json", ignoreCase = true)) {
                 versionJsonUrl = dlUrl
+                versionJsonApiUrl = apiUrl
             } else if (name.endsWith(".apk", ignoreCase = true) && apkUrl == null) {
                 apkUrl = dlUrl
+                apkApiUrl = apiUrl
             }
         }
 
-        if (!versionJsonUrl.isNullOrBlank()) {
+        // For private repos with token, fetch version.json via API asset URL
+        val targetVersionUrl = if (token.isNotBlank() && !versionJsonApiUrl.isNullOrBlank()) {
+            versionJsonApiUrl
+        } else {
+            versionJsonUrl
+        }
+        val preferredApkUrl = if (token.isNotBlank() && !apkApiUrl.isNullOrBlank()) {
+            apkApiUrl
+        } else {
+            apkUrl
+        }
+
+        if (!targetVersionUrl.isNullOrBlank()) {
             runCatching {
-                val req = Request.Builder().url(versionJsonUrl).build()
-                client.newCall(req).execute().use { res ->
+                val reqBuilder = Request.Builder()
+                    .url(targetVersionUrl)
+                    .header("User-Agent", "PulsoMedia-Android/${BuildConfig.VERSION_NAME}")
+                    .header("Cache-Control", "no-cache")
+                if (token.isNotBlank() && targetVersionUrl.contains("api.github.com")) {
+                    reqBuilder.header("Authorization", "Bearer $token")
+                    reqBuilder.header("Accept", "application/octet-stream")
+                }
+                client.newCall(reqBuilder.build()).execute().use { res ->
                     if (res.isSuccessful) {
                         val dto = versionAdapter.fromJson(res.body?.string().orEmpty())
                         if (dto != null) {
@@ -155,7 +237,7 @@ class AppUpdater(private val context: Context) {
                                 versionCode = dto.versionCode,
                                 versionName = dto.versionName,
                                 buildSha = dto.buildSha,
-                                apkUrl = dto.apkUrl ?: apkUrl ?: return null,
+                                apkUrl = preferredApkUrl ?: dto.apkUrl ?: return null,
                                 releaseNotes = dto.releaseNotes ?: body,
                                 expectedSha256 = dto.sha256,
                                 source = source
@@ -166,20 +248,45 @@ class AppUpdater(private val context: Context) {
             }
         }
 
-        if (apkUrl == null) return null
+        if (preferredApkUrl == null) return null
         val versionParts = tagName.removePrefix("v").split("-")
         val versionName = versionParts.firstOrNull().orEmpty().ifBlank { tagName }
         val sha = versionParts.getOrNull(1).orEmpty()
-        val inferredCode = versionName.filter { it.isDigit() }.toIntOrNull() ?: (BuildConfig.VERSION_CODE + 1)
+        val inferredCode = inferVersionCodeFromName(versionName)
 
         return UpdateInfo(
             versionCode = inferredCode,
             versionName = versionName,
             buildSha = sha,
-            apkUrl = apkUrl,
+            apkUrl = preferredApkUrl,
             releaseNotes = body,
             source = source
         )
+    }
+
+    private fun inferVersionCodeFromName(versionName: String): Int {
+        val nums = Regex("""\d+""").findAll(versionName).mapNotNull { it.value.toIntOrNull() }.toList()
+        // Matches CI convention 1.0.<run> -> 1000 + <run>
+        if (nums.size >= 3 && nums[0] == 1 && nums[1] == 0) {
+            return 1000 + nums[2]
+        }
+        return if (nums.isNotEmpty()) {
+            nums.fold(0) { acc, n -> acc * 100 + n }
+        } else {
+            BuildConfig.VERSION_CODE + 1
+        }
+    }
+
+    private fun compareVersionNames(remote: String, local: String): Int {
+        val r = Regex("""\d+""").findAll(remote).mapNotNull { it.value.toIntOrNull() }.toList()
+        val l = Regex("""\d+""").findAll(local).mapNotNull { it.value.toIntOrNull() }.toList()
+        val maxLen = maxOf(r.size, l.size)
+        for (i in 0 until maxLen) {
+            val rv = r.getOrElse(i) { 0 }
+            val lv = l.getOrElse(i) { 0 }
+            if (rv != lv) return rv.compareTo(lv)
+        }
+        return 0
     }
 
     suspend fun downloadAndVerifyApk(
@@ -191,17 +298,25 @@ class AppUpdater(private val context: Context) {
         val targetFile = File(updatesDir, "pulso-update-${info.versionCode}.apk")
 
         val downloadError = runCatching {
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(info.apkUrl)
-                .applyGitHubHeaders(token, acceptJson = false)
-                .build()
-            client.newCall(req).execute().use { res ->
+                .header("User-Agent", "PulsoMedia-Android/${BuildConfig.VERSION_NAME}")
+            if (info.apkUrl.contains("api.github.com")) {
+                reqBuilder.header("Accept", "application/octet-stream")
+                if (token.isNotBlank()) reqBuilder.header("Authorization", "Bearer $token")
+            }
+            client.newCall(reqBuilder.build()).execute().use { res ->
                 if (!res.isSuccessful) {
                     throw IllegalStateException("No se pudo descargar el APK (HTTP ${res.code})")
                 }
                 val body = res.body ?: throw IllegalStateException("Archivo de actualización vacío")
                 val total = body.contentLength()
                 var readTotal = 0L
+                var lastReportedPct = -2
+                if (total <= 0L) {
+                    onProgress(-1)
+                    lastReportedPct = -1
+                }
                 FileOutputStream(targetFile).use { out ->
                     body.byteStream().use { input ->
                         val buffer = ByteArray(8192)
@@ -209,8 +324,12 @@ class AppUpdater(private val context: Context) {
                         while (input.read(buffer).also { read = it } != -1) {
                             out.write(buffer, 0, read)
                             readTotal += read
-                            if (total > 0) {
-                                onProgress(((readTotal * 100) / total).toInt().coerceIn(0, 100))
+                            if (total > 0L) {
+                                val pct = ((readTotal * 100) / total).toInt().coerceIn(0, 100)
+                                if (pct != lastReportedPct) {
+                                    lastReportedPct = pct
+                                    onProgress(pct)
+                                }
                             }
                         }
                     }
@@ -247,7 +366,7 @@ class AppUpdater(private val context: Context) {
         }
 
         val archiveVersionCode = getVersionCodeCompat(archiveInfo)
-        val installedVersionCode = BuildConfig.VERSION_CODE.toLong()
+        val installedVersionCode = getInstalledVersionCode().toLong()
         if (archiveVersionCode < installedVersionCode) {
             apkFile.delete()
             return UpdateState.Error("La compilación descargada es anterior a la versión instalada.")
@@ -257,7 +376,7 @@ class AppUpdater(private val context: Context) {
         val archiveSha = getArchiveSigningSha256(pm, apkFile.absolutePath)
 
         if (!installedSha.isNullOrBlank() && !archiveSha.isNullOrBlank() &&
-            !installedSha.equals(archiveSha, ignoreCase = true)
+            !normalizeHex(installedSha).equals(normalizeHex(archiveSha), ignoreCase = true)
         ) {
             return UpdateState.SignatureConflict(
                 apkPath = apkFile.absolutePath,
@@ -330,15 +449,21 @@ class AppUpdater(private val context: Context) {
                 val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: throw IllegalStateException("No se pudo crear el archivo en Descargas.")
-                resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(source).use { input -> input.copyTo(out) }
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(source).use { input -> input.copyTo(out) }
+                    } ?: throw IllegalStateException("No se pudo escribir el archivo en Descargas.")
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    uri.toString()
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
                 }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                uri.toString()
             } else {
-                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PulsoMedia")
+                val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+                val dir = File(baseDir, "PulsoMedia")
                 if (!dir.exists()) dir.mkdirs()
                 val dest = File(dir, fileName)
                 source.copyTo(dest, overwrite = true)
@@ -355,12 +480,37 @@ class AppUpdater(private val context: Context) {
         }
     }
 
-    private fun Request.Builder.applyGitHubHeaders(token: String, acceptJson: Boolean = true): Request.Builder {
+    private fun Request.Builder.applyGitHubApiHeaders(token: String): Request.Builder {
         header("User-Agent", "PulsoMedia-Android/${BuildConfig.VERSION_NAME}")
-        if (acceptJson) header("Accept", "application/vnd.github+json")
+        header("Accept", "application/vnd.github+json")
+        header("Cache-Control", "no-cache")
         if (token.isNotBlank()) header("Authorization", "Bearer $token")
         return this
     }
+
+    private fun normalizeHex(hex: String): String = hex.replace(":", "").trim()
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledVersionCode(): Int = runCatching {
+        val pm = context.packageManager
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            pm.getPackageInfo(context.packageName, 0)
+        }
+        getVersionCodeCompat(info).toInt()
+    }.getOrDefault(BuildConfig.VERSION_CODE)
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledVersionName(): String = runCatching {
+        val pm = context.packageManager
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            pm.getPackageInfo(context.packageName, 0)
+        }
+        info.versionName ?: BuildConfig.VERSION_NAME
+    }.getOrDefault(BuildConfig.VERSION_NAME)
 
     @Suppress("DEPRECATION")
     private fun getPackageArchiveInfoCompat(pm: PackageManager, path: String): PackageInfo? {

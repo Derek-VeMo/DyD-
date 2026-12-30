@@ -70,6 +70,9 @@ class MainViewModel(
     private val _showQuickMp3Dialog = MutableStateFlow(false)
     val showQuickMp3Dialog: StateFlow<Boolean> = _showQuickMp3Dialog.asStateFlow()
 
+    private val _isUpdatingEngine = MutableStateFlow(false)
+    val isUpdatingEngine: StateFlow<Boolean> = _isUpdatingEngine.asStateFlow()
+
     private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
 
@@ -95,6 +98,19 @@ class MainViewModel(
     fun reinitEngine() {
         viewModelScope.launch {
             repository.ensureEngineReady()
+        }
+    }
+
+    fun updateEngine() {
+        if (_isUpdatingEngine.value) return
+        viewModelScope.launch {
+            _isUpdatingEngine.value = true
+            repository.updateEngineBinary(forceNightly = true)
+                .onSuccess { msg -> emitMessage(msg) }
+                .onFailure { err ->
+                    emitMessage(err.localizedMessage ?: "No se pudo actualizar el motor yt-dlp.")
+                }
+            _isUpdatingEngine.value = false
         }
     }
 
@@ -309,13 +325,20 @@ class MainViewModel(
         viewModelScope.launch { settingsDataStore.updateSettings(transform) }
     }
 
-    fun checkForUpdates() {
+    fun checkForUpdates(repoOverride: String? = null, tokenOverride: String? = null) {
         viewModelScope.launch {
             val currentSettings = settingsDataStore.settingsFlow.first()
+            val targetRepo = (repoOverride ?: currentSettings.githubRepo).trim().trim('/')
+            val targetToken = (tokenOverride ?: currentSettings.githubToken).trim()
+            if (repoOverride != null || tokenOverride != null) {
+                settingsDataStore.updateSettings {
+                    it.copy(githubRepo = targetRepo, githubToken = targetToken)
+                }
+            }
             _updateState.value = UpdateState.Checking
             _updateState.value = appUpdater.checkForUpdates(
-                repoInput = currentSettings.githubRepo,
-                token = currentSettings.githubToken
+                repoInput = targetRepo,
+                token = targetToken
             )
         }
     }

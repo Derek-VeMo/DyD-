@@ -36,6 +36,16 @@ interface DownloadTaskDao {
     )
 
     @Query(
+        "UPDATE download_tasks SET status = :status, progress = :progress, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+    )
+    suspend fun updateProgressIfActive(
+        id: Long,
+        status: String,
+        progress: Int,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
         "UPDATE download_tasks SET status = :status, progress = 100, localUri = :localUri, mimeType = :mimeType, fileName = :fileName, sizeBytes = :sizeBytes, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id"
     )
     suspend fun markCompleted(

@@ -23,6 +23,7 @@ import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,26 +39,34 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MediaRepository(
     private val context: Context,
     private val taskDao: DownloadTaskDao
 ) {
     private val initMutex = Mutex()
+    private val updateMutex = Mutex()
+    private val downloadSemaphore = Semaphore(1)
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val autoUpdatedThisSession = AtomicBoolean(false)
 
     private val _engineStatus = MutableStateFlow<EngineStatus>(EngineStatus.Initializing)
     val engineStatus: StateFlow<EngineStatus> = _engineStatus.asStateFlow()
 
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val moshi: Moshi = Moshi.Builder()
@@ -93,215 +102,164 @@ class MediaRepository(
         }
     }
 
+    suspend fun updateEngineBinary(forceNightly: Boolean = true): Result<String> = withContext(Dispatchers.IO) {
+        updateMutex.withLock {
+            val ready = ensureEngineReady()
+            if (!ready) {
+                return@withContext Result.failure(IllegalStateException("El motor local no está inicializado."))
+            }
+            val result = runCatching {
+                val primaryChannel = if (forceNightly) UpdateChannel.NIGHTLY else UpdateChannel.STABLE
+                YoutubeDL.getInstance().updateYoutubeDL(context, primaryChannel)
+            }.recoverCatching {
+                YoutubeDL.getInstance().updateYoutubeDL(context, UpdateChannel.STABLE)
+            }
+            result.map { status ->
+                val version = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() } ?: "actualizado"
+                _engineStatus.value = EngineStatus.Ready(version)
+                clearYtDlpCache()
+                when (status) {
+                    YoutubeDL.UpdateStatus.DONE -> "Motor actualizado a yt-dlp $version"
+                    YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Motor ya al día ($version)"
+                    else -> "Motor listo ($version)"
+                }
+            }
+        }
+    }
+
+    private fun clearYtDlpCache() {
+        runCatching {
+            val cacheReq = YoutubeDLRequest(emptyList()).apply {
+                addOption("--rm-cache-dir")
+            }
+            YoutubeDL.getInstance().execute(cacheReq)
+        }
+    }
+
     suspend fun fetchMediaInfo(url: String, settings: AppSettings): Result<MediaInfo> = withContext(Dispatchers.IO) {
         val normalizedUrl = url.trim()
         if (!YouTubeUrlParser.isValidYouTubeUrl(normalizedUrl)) {
             return@withContext Result.failure(IllegalArgumentException("URL de YouTube no válida"))
         }
 
-        val engineReady = ensureEngineReady()
-        if (engineReady) {
-            val localResult = runCatching { extractInfoOnDevice(normalizedUrl) }
-            if (localResult.isSuccess) return@withContext localResult
+        val detectedKind = YouTubeUrlParser.detectKind(normalizedUrl)
 
-            val errMsg = localResult.exceptionOrNull()?.localizedMessage.orEmpty()
-            if (isStrictMembersOnlyError(errMsg)) {
-                return@withContext Result.success(
-                    MediaInfo(
-                        url = normalizedUrl,
-                        title = "Contenido exclusivo para miembros",
-                        channel = "YouTube",
-                        thumbnailUrl = YouTubeUrlParser.thumbnailUrlForVideo(normalizedUrl),
-                        durationLabel = "--:--",
-                        kind = MediaKind.VIDEO,
-                        availability = Availability.MEMBERS_ONLY,
-                        isPreviewOnly = false,
-                        membersOnlyReason = "YouTube exige una cuenta con membresía activa para acceder a este video."
-                    )
-                )
+        // Playlists need yt-dlp --flat-playlist to enumerate items
+        if (detectedKind == MediaKind.PLAYLIST) {
+            val ready = ensureEngineReady()
+            if (ready) {
+                val playlistInfo = runCatching { extractPlaylistFast(normalizedUrl) }.getOrNull()
+                if (playlistInfo != null) return@withContext Result.success(playlistInfo)
             }
         }
 
-        // Fast fallback preview via YouTube oEmbed while preserving direct download capability
+        // Instant lookup (~250ms) via YouTube oEmbed for videos and lives so the sheet opens immediately
         val oEmbed = fetchOEmbedPreview(normalizedUrl)
-        val detectedKind = YouTubeUrlParser.detectKind(normalizedUrl)
+        val fallbackTitle = when {
+            oEmbed?.title?.isNotBlank() == true -> oEmbed.title
+            detectedKind == MediaKind.PLAYLIST -> "Lista de reproducción de YouTube"
+            detectedKind == MediaKind.LIVE -> "Transmisión en vivo de YouTube"
+            else -> "Video de YouTube"
+        }
+        val fallbackChannel = oEmbed?.author_name?.takeIf { it.isNotBlank() } ?: "YouTube"
+        val fallbackThumb = oEmbed?.thumbnail_url?.takeIf { it.isNotBlank() }
+            ?: YouTubeUrlParser.thumbnailUrlForVideo(normalizedUrl)
+
         Result.success(
             MediaInfo(
                 url = normalizedUrl,
-                title = oEmbed?.title?.takeIf { it.isNotBlank() }
-                    ?: when (detectedKind) {
-                        MediaKind.PLAYLIST -> "Lista de reproducción de YouTube"
-                        MediaKind.LIVE -> "Transmisión en vivo de YouTube"
-                        MediaKind.VIDEO -> "Video de YouTube"
-                    },
-                channel = oEmbed?.author_name?.takeIf { it.isNotBlank() } ?: "YouTube",
-                thumbnailUrl = oEmbed?.thumbnail_url?.takeIf { it.isNotBlank() }
-                    ?: YouTubeUrlParser.thumbnailUrlForVideo(normalizedUrl),
+                title = fallbackTitle,
+                channel = fallbackChannel,
+                thumbnailUrl = fallbackThumb,
                 durationLabel = when (detectedKind) {
                     MediaKind.LIVE -> "EN VIVO"
                     MediaKind.PLAYLIST -> "LISTA"
-                    MediaKind.VIDEO -> "--:--"
+                    MediaKind.VIDEO -> "HD / MP3"
                 },
                 kind = detectedKind,
                 availability = Availability.PUBLIC,
                 isPreviewOnly = false,
                 availableResolutions = MediaInfo.DEFAULT_RESOLUTIONS,
                 availableBitrates = MediaInfo.DEFAULT_BITRATES,
-                audioTracks = MediaInfo.DEFAULT_AUDIO_TRACKS,
+                audioTracks = listOf(
+                    AudioTrackOption("orig", "Audio original", "orig", isOriginal = true),
+                    AudioTrackOption("es", "Español (si está disponible)", "es"),
+                    AudioTrackOption("en", "Inglés (si está disponible)", "en"),
+                    AudioTrackOption("pt", "Portugués (si está disponible)", "pt")
+                ),
                 subtitles = MediaInfo.DEFAULT_SUBTITLES
             )
         )
     }
 
-    private fun extractInfoOnDevice(url: String): MediaInfo {
+    private fun extractPlaylistFast(url: String): MediaInfo {
         val request = YoutubeDLRequest(url).apply {
             addOption("--dump-single-json")
             addOption("--flat-playlist")
             addOption("--no-warnings")
             addOption("--skip-download")
-            addOption("--extractor-args", "youtube:player_client=android_vr,ios,mweb,web")
+            addOption("--socket-timeout", "12")
+            addOption("--extractor-args", "youtube:player_client=android")
         }
 
         val response = YoutubeDL.getInstance().execute(request)
         val json = JSONObject(response.out.trim())
-        val type = json.optString("_type")
-
-        if (type == "playlist") {
-            val entriesArray = json.optJSONArray("entries")
-            val entries = mutableListOf<PlaylistEntry>()
-            if (entriesArray != null) {
-                val limit = minOf(entriesArray.length(), 150)
-                for (i in 0 until limit) {
-                    val item = entriesArray.optJSONObject(i) ?: continue
-                    val id = item.optString("id").ifBlank { "item_$i" }
-                    val rawItemUrl = item.optString("url")
-                    val itemUrl = if (rawItemUrl.startsWith("http")) {
-                        rawItemUrl
-                    } else {
-                        "https://www.youtube.com/watch?v=$id"
-                    }
-                    val availRaw = item.optString("availability").lowercase(Locale.ROOT)
-                    val availability = if (availRaw == "subscriber_only" || availRaw == "premium_only") {
-                        Availability.MEMBERS_ONLY
-                    } else {
-                        Availability.PUBLIC
-                    }
-                    entries.add(
-                        PlaylistEntry(
-                            id = id,
-                            url = itemUrl,
-                            title = item.optString("title").ifBlank { "Video de la lista" },
-                            channel = item.optString("uploader").ifBlank {
-                                item.optString("channel").ifBlank { "YouTube" }
-                            },
-                            durationLabel = formatDuration(item.optLong("duration", 0L), false),
-                            thumbnailUrl = if (id.length == 11) {
-                                "https://i.ytimg.com/vi/$id/hqdefault.jpg"
-                            } else {
-                                null
-                            },
-                            availability = availability
-                        )
+        val entriesArray = json.optJSONArray("entries")
+        val entries = mutableListOf<PlaylistEntry>()
+        if (entriesArray != null) {
+            val limit = minOf(entriesArray.length(), 150)
+            for (i in 0 until limit) {
+                val item = entriesArray.optJSONObject(i) ?: continue
+                val id = item.optString("id").ifBlank { "item_$i" }
+                val rawItemUrl = item.optString("url")
+                val itemUrl = if (rawItemUrl.startsWith("http")) {
+                    rawItemUrl
+                } else {
+                    "https://www.youtube.com/watch?v=$id"
+                }
+                val availRaw = item.optString("availability").lowercase(Locale.ROOT)
+                val availability = if (availRaw == "subscriber_only" || availRaw == "premium_only") {
+                    Availability.MEMBERS_ONLY
+                } else {
+                    Availability.PUBLIC
+                }
+                entries.add(
+                    PlaylistEntry(
+                        id = id,
+                        url = itemUrl,
+                        title = item.optString("title").ifBlank { "Video de la lista" },
+                        channel = item.optString("uploader").ifBlank {
+                            item.optString("channel").ifBlank { "YouTube" }
+                        },
+                        durationLabel = formatDuration(item.optLong("duration", 0L), false),
+                        thumbnailUrl = if (id.length == 11) {
+                            "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+                        } else {
+                            null
+                        },
+                        availability = availability
                     )
-                }
-            }
-
-            return MediaInfo(
-                url = url,
-                title = json.optString("title").ifBlank { "Lista de reproducción" },
-                channel = json.optString("uploader").ifBlank {
-                    json.optString("channel").ifBlank { "YouTube" }
-                },
-                thumbnailUrl = entries.firstOrNull()?.thumbnailUrl,
-                durationLabel = "${entries.size} ítems",
-                kind = MediaKind.PLAYLIST,
-                availability = Availability.PUBLIC,
-                isPreviewOnly = false,
-                availableResolutions = MediaInfo.DEFAULT_RESOLUTIONS,
-                availableBitrates = MediaInfo.DEFAULT_BITRATES,
-                audioTracks = MediaInfo.DEFAULT_AUDIO_TRACKS,
-                subtitles = MediaInfo.DEFAULT_SUBTITLES,
-                playlistEntries = entries
-            )
-        }
-
-        val isLive = json.optBoolean("is_live", false)
-        val availRaw = json.optString("availability").lowercase(Locale.ROOT)
-        val availability = if (availRaw == "subscriber_only" || availRaw == "premium_only") {
-            Availability.MEMBERS_ONLY
-        } else {
-            Availability.PUBLIC
-        }
-
-        val heights = sortedSetOf<Int>()
-        val audioTracks = mutableListOf(
-            AudioTrackOption(id = "orig", label = "Audio original", languageCode = "orig", isOriginal = true)
-        )
-        val seenLangs = mutableSetOf("orig")
-
-        val formats = json.optJSONArray("formats")
-        if (formats != null) {
-            for (i in 0 until formats.length()) {
-                val f = formats.optJSONObject(i) ?: continue
-                val vcodec = f.optString("vcodec", "none")
-                val acodec = f.optString("acodec", "none")
-                val height = f.optInt("height", 0)
-                if (vcodec != "none" && height in setOf(360, 480, 720, 1080, 1440, 2160)) {
-                    heights.add(height)
-                }
-                val lang = f.optString("language")
-                if (acodec != "none" && lang.isNotBlank() && seenLangs.add(lang)) {
-                    val note = f.optString("language_note").ifBlank { lang.uppercase(Locale.ROOT) }
-                    audioTracks.add(AudioTrackOption(id = lang, label = note, languageCode = lang))
-                }
+                )
             }
         }
-
-        val resolutions = if (heights.isNotEmpty()) {
-            heights.map { "${it}p" }
-        } else {
-            MediaInfo.DEFAULT_RESOLUTIONS
-        }
-
-        val subtitles = mutableListOf<SubtitleOption>()
-        val seenSubs = mutableSetOf<String>()
-        val subsJson = json.optJSONObject("subtitles")
-        subsJson?.keys()?.forEach { langCode ->
-            if (subtitles.size < 10 && seenSubs.add(langCode)) {
-                subtitles.add(SubtitleOption(langCode, langCode.uppercase(Locale.ROOT), false))
-            }
-        }
-        val autoSubsJson = json.optJSONObject("automatic_captions")
-        val priorityLangs = listOf("es", "en", "pt", "fr", "de", "it")
-        autoSubsJson?.keys()?.forEach { langCode ->
-            if (langCode in priorityLangs && seenSubs.add(langCode)) {
-                subtitles.add(SubtitleOption(langCode, "${langCode.uppercase(Locale.ROOT)} (auto)", true))
-            }
-        }
-        if (subtitles.isEmpty()) subtitles.addAll(MediaInfo.DEFAULT_SUBTITLES)
 
         return MediaInfo(
             url = url,
-            title = json.optString("title").ifBlank { "Video de YouTube" },
+            title = json.optString("title").ifBlank { "Lista de reproducción" },
             channel = json.optString("uploader").ifBlank {
                 json.optString("channel").ifBlank { "YouTube" }
             },
-            thumbnailUrl = json.optString("thumbnail").ifBlank {
-                YouTubeUrlParser.thumbnailUrlForVideo(url)
-            },
-            durationLabel = formatDuration(json.optLong("duration", 0L), isLive),
-            kind = if (isLive) MediaKind.LIVE else MediaKind.VIDEO,
-            availability = availability,
+            thumbnailUrl = entries.firstOrNull()?.thumbnailUrl,
+            durationLabel = "${entries.size} ítems",
+            kind = MediaKind.PLAYLIST,
+            availability = Availability.PUBLIC,
             isPreviewOnly = false,
-            availableResolutions = resolutions,
+            availableResolutions = MediaInfo.DEFAULT_RESOLUTIONS,
             availableBitrates = MediaInfo.DEFAULT_BITRATES,
-            audioTracks = audioTracks.take(8),
-            subtitles = subtitles,
-            membersOnlyReason = if (availability == Availability.MEMBERS_ONLY) {
-                "YouTube exige una cuenta con membresía activa para acceder a este video."
-            } else {
-                null
-            }
+            audioTracks = MediaInfo.DEFAULT_AUDIO_TRACKS,
+            subtitles = MediaInfo.DEFAULT_SUBTITLES,
+            playlistEntries = entries
         )
     }
 
@@ -324,6 +282,7 @@ class MediaRepository(
     suspend fun enqueueTasks(tasks: List<DownloadTaskEntity>): List<Long> = taskDao.insertAll(tasks)
 
     suspend fun processDownloadJob(taskId: Long, settings: AppSettings) = withContext(Dispatchers.IO) {
+        downloadSemaphore.withPermit {
         val task = taskDao.getById(taskId) ?: return@withContext
         if (task.parsedStatus == DownloadStatus.MEMBERS_ONLY || task.parsedStatus == DownloadStatus.CANCELLED) {
             return@withContext
@@ -359,118 +318,212 @@ class MediaRepository(
             720
         }
 
-        val request = YoutubeDLRequest(task.sourceUrl).apply {
-            addOption("-o", "${workDir.absolutePath}/%(title).100s.%(ext)s")
-            addOption("--no-playlist")
-            addOption("--no-warnings")
-            addOption("--no-mtime")
-            addOption("--extractor-args", "youtube:player_client=android_vr,ios,mweb,web")
+        // Fallback extractor strategies to bypass stale/blocked YouTube 403 clients
+        val strategies: List<String?> = listOf(
+            null,
+            "youtube:player_client=android",
+            "youtube:player_client=tv,web_embedded"
+        )
 
-            if (task.liveModeLabel == "DVR") {
-                addOption("--live-from-start")
+        var lastError: String? = null
+
+        for ((index, extractorArgs) in strategies.withIndex()) {
+            val latestBeforeAttempt = taskDao.getById(taskId)
+            if (latestBeforeAttempt == null || latestBeforeAttempt.parsedStatus == DownloadStatus.CANCELLED) {
+                workDir.deleteRecursively()
+                return@withContext
             }
 
-            if (isAudio) {
-                addOption("-f", "bestaudio/best")
-                addOption("-x")
-                addOption("--audio-format", "mp3")
-                addOption("--audio-quality", "${bitrate}K")
-            } else {
-                val trackLang = task.audioTrackLabel.takeIf {
-                    it.isNotBlank() && !it.equals("Audio original", ignoreCase = true)
-                }
-                val formatExpr = if (trackLang != null) {
-                    "bestvideo[height<=$height]+bestaudio[language=$trackLang]/bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
-                } else {
-                    "bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
-                }
-                addOption("-f", formatExpr)
-                addOption("--merge-output-format", "mp4")
+            // Clean partial files between retries
+            workDir.listFiles()?.forEach { it.delete() }
 
-                if (!task.subtitleLanguage.isNullOrBlank()) {
-                    addOption("--write-subs")
-                    addOption("--write-auto-subs")
-                    addOption("--sub-langs", task.subtitleLanguage)
-                    if (task.embedSubtitles) {
-                        addOption("--embed-subs")
-                    }
-                }
-            }
-        }
+            val request = buildDownloadRequest(
+                task = task,
+                workDir = workDir,
+                isAudio = isAudio,
+                bitrate = bitrate,
+                height = height,
+                extractorArgs = extractorArgs
+            )
 
-        var lastSavedProgress = -1
-        try {
-            taskDao.updateState(taskId, DownloadStatus.DOWNLOADING.name, 5, null)
+            var lastSavedProgress = -1
+            try {
+                taskDao.updateState(
+                    taskId,
+                    DownloadStatus.DOWNLOADING.name,
+                    if (index == 0) 5 else 8,
+                    null
+                )
 
-            YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-                val pct = progress.toInt().coerceIn(0, 99)
-                val isConverting = line.contains("[ExtractAudio]", ignoreCase = true) ||
-                    line.contains("[Merger]", ignoreCase = true) ||
-                    line.contains("[EmbedSubtitle]", ignoreCase = true) ||
-                    line.contains("[ffmpeg]", ignoreCase = true)
-                val nextStatus = if (isConverting) DownloadStatus.CONVERTING.name else DownloadStatus.DOWNLOADING.name
-                if (isConverting || pct >= lastSavedProgress + 2) {
-                    lastSavedProgress = pct
-                    repoScope.launch {
-                        val current = taskDao.getById(taskId)
-                        if (current != null && current.parsedStatus != DownloadStatus.CANCELLED) {
-                            taskDao.updateState(taskId, nextStatus, if (isConverting) maxOf(pct, 92) else pct, null)
+                YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
+                    val pct = progress.toInt().coerceIn(0, 99)
+                    val isConverting = line.contains("[ExtractAudio]", ignoreCase = true) ||
+                        line.contains("[Merger]", ignoreCase = true) ||
+                        line.contains("[EmbedSubtitle]", ignoreCase = true) ||
+                        line.contains("[ffmpeg]", ignoreCase = true)
+                    val nextStatus = if (isConverting) DownloadStatus.CONVERTING.name else DownloadStatus.DOWNLOADING.name
+                    if (isConverting || pct >= lastSavedProgress + 2) {
+                        lastSavedProgress = pct
+                        repoScope.launch {
+                            taskDao.updateProgressIfActive(
+                                id = taskId,
+                                status = nextStatus,
+                                progress = if (isConverting) maxOf(pct, 92) else pct
+                            )
                         }
                     }
                 }
-            }
 
-            val latestLocal = taskDao.getById(taskId)
-            if (latestLocal == null || latestLocal.parsedStatus == DownloadStatus.CANCELLED) {
+                val latestAfter = taskDao.getById(taskId)
+                if (latestAfter == null || latestAfter.parsedStatus == DownloadStatus.CANCELLED) {
+                    workDir.deleteRecursively()
+                    return@withContext
+                }
+
+                val producedFiles = workDir.listFiles()?.filter { it.isFile }.orEmpty()
+                if (producedFiles.isEmpty()) {
+                    lastError = "No se generó ningún archivo de salida."
+                    continue
+                }
+
+                val targetExt = if (isAudio) "mp3" else "mp4"
+                val outputFile = producedFiles.firstOrNull { it.extension.equals(targetExt, ignoreCase = true) }
+                    ?: producedFiles.filterNot { isSubtitleFile(it) }.maxByOrNull { it.length() }
+                    ?: producedFiles.first()
+
+                val mime = MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(outputFile.extension.lowercase(Locale.ROOT))
+                    ?: if (isAudio) "audio/mpeg" else "video/mp4"
+
+                saveFileToMediaStore(taskId, outputFile, sanitizeFileName(outputFile.name), mime)
+
+                // Preserve external subtitle files when embedSubtitles is disabled
+                if (!isAudio && !task.subtitleLanguage.isNullOrBlank() && !task.embedSubtitles) {
+                    producedFiles.filter { isSubtitleFile(it) && it != outputFile }.forEach { subFile ->
+                        runCatching {
+                            val subMime = MimeTypeMap.getSingleton()
+                                .getMimeTypeFromExtension(subFile.extension.lowercase(Locale.ROOT))
+                                ?: "application/x-subrip"
+                            writeFileToStorage(subFile, sanitizeFileName(subFile.name), subMime)
+                        }
+                    }
+                }
+
                 workDir.deleteRecursively()
                 return@withContext
+            } catch (err: Throwable) {
+                val latestOnErr = taskDao.getById(taskId)
+                if (latestOnErr == null || latestOnErr.parsedStatus == DownloadStatus.CANCELLED) {
+                    workDir.deleteRecursively()
+                    return@withContext
+                }
+
+                val msg = err.localizedMessage ?: err.message ?: "Error al procesar la descarga."
+                lastError = msg
+
+                if (isStrictMembersOnlyError(msg)) {
+                    workDir.deleteRecursively()
+                    taskDao.updateState(
+                        taskId,
+                        DownloadStatus.MEMBERS_ONLY.name,
+                        0,
+                        "YouTube requiere una membresía activa para descargar este contenido."
+                    )
+                    return@withContext
+                }
+
+                if (isPrivateOrUnavailableError(msg)) {
+                    workDir.deleteRecursively()
+                    taskDao.updateState(
+                        taskId,
+                        DownloadStatus.FAILED.name,
+                        0,
+                        "Este video es privado o no está disponible."
+                    )
+                    return@withContext
+                }
+
+                val isForbidden = isHttp403Error(msg)
+                if (isForbidden) {
+                    clearYtDlpCache()
+                    if (autoUpdatedThisSession.compareAndSet(false, true)) {
+                        taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 4, null)
+                        val updateResult = updateEngineBinary(forceNightly = true)
+                        if (updateResult.isFailure) {
+                            autoUpdatedThisSession.set(false)
+                        }
+                    }
+                    // Continue loop to next client fallback strategy!
+                    continue
+                }
+
+                // Non-403 fatal error: stop retrying
+                break
             }
+        }
 
-            val producedFiles = workDir.listFiles()?.filter { it.isFile }.orEmpty()
-            if (producedFiles.isEmpty()) {
-                taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, "No se generó ningún archivo.")
-                workDir.deleteRecursively()
-                return@withContext
+        workDir.deleteRecursively()
+        val finalMsg = when {
+            lastError != null && isHttp403Error(lastError) ->
+                "YouTube devolvió HTTP 403. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
+            else -> (lastError ?: "No se pudo completar la descarga.").take(220)
+        }
+        taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, finalMsg)
+        }
+    }
+
+    private fun buildDownloadRequest(
+        task: DownloadTaskEntity,
+        workDir: File,
+        isAudio: Boolean,
+        bitrate: Int,
+        height: Int,
+        extractorArgs: String?
+    ): YoutubeDLRequest = YoutubeDLRequest(task.sourceUrl).apply {
+        addOption("-o", "${workDir.absolutePath}/%(title).100s.%(ext)s")
+        addOption("--no-playlist")
+        addOption("--no-warnings")
+        addOption("--no-mtime")
+        addOption("--no-check-certificates")
+        addOption("--geo-bypass")
+        addOption("--force-ipv4")
+        addOption("--socket-timeout", "15")
+        addOption("--retries", "3")
+        addOption("--fragment-retries", "3")
+
+        if (!extractorArgs.isNullOrBlank()) {
+            addOption("--extractor-args", extractorArgs)
+        }
+
+        if (task.liveModeLabel == "DVR") {
+            addOption("--live-from-start")
+        }
+
+        if (isAudio) {
+            addOption("-f", "bestaudio/best")
+            addOption("-x")
+            addOption("--audio-format", "mp3")
+            addOption("--audio-quality", "${bitrate}K")
+        } else {
+            val trackLang = task.audioTrackLabel.takeIf {
+                it.isNotBlank() && !it.equals("Audio original", ignoreCase = true)
             }
-
-            val targetExt = if (isAudio) "mp3" else "mp4"
-            val outputFile = producedFiles.firstOrNull { it.extension.equals(targetExt, ignoreCase = true) }
-                ?: producedFiles.maxByOrNull { it.length() }
-                ?: producedFiles.first()
-
-            val mime = MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(outputFile.extension.lowercase(Locale.ROOT))
-                ?: if (isAudio) "audio/mpeg" else "video/mp4"
-
-            val safeName = sanitizeFileName(outputFile.name)
-            saveFileToMediaStore(taskId, outputFile, safeName, mime)
-            workDir.deleteRecursively()
-        } catch (err: Throwable) {
-            workDir.deleteRecursively()
-            val latestLocal = taskDao.getById(taskId)
-            if (latestLocal == null || latestLocal.parsedStatus == DownloadStatus.CANCELLED) {
-                return@withContext
+            val formatExpr = if (trackLang != null) {
+                "bestvideo[height<=$height]+bestaudio[language=$trackLang]/bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
+            } else {
+                "bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
             }
-            val msg = err.localizedMessage ?: err.message ?: "Error al procesar la descarga."
-            when {
-                isStrictMembersOnlyError(msg) -> taskDao.updateState(
-                    taskId,
-                    DownloadStatus.MEMBERS_ONLY.name,
-                    0,
-                    "YouTube requiere una membresía activa para descargar este contenido."
-                )
-                isPrivateOrUnavailableError(msg) -> taskDao.updateState(
-                    taskId,
-                    DownloadStatus.FAILED.name,
-                    0,
-                    "Este video es privado o no está disponible."
-                )
-                else -> taskDao.updateState(
-                    taskId,
-                    DownloadStatus.FAILED.name,
-                    0,
-                    msg.take(220)
-                )
+            addOption("-f", formatExpr)
+            addOption("--merge-output-format", "mp4")
+
+            if (!task.subtitleLanguage.isNullOrBlank()) {
+                addOption("--write-subs")
+                addOption("--write-auto-subs")
+                addOption("--sub-langs", task.subtitleLanguage)
+                addOption("--convert-subs", "srt")
+                if (task.embedSubtitles) {
+                    addOption("--embed-subs")
+                }
             }
         }
     }
@@ -481,37 +534,8 @@ class MediaRepository(
         fileName: String,
         mimeType: String
     ) {
-        val savedUri: Uri
         val fileSize = sourceFile.length()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PulsoMedia")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            savedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("No se pudo crear el archivo en Descargas/PulsoMedia")
-            resolver.openOutputStream(savedUri)?.use { out ->
-                FileInputStream(sourceFile).use { input -> input.copyTo(out) }
-            } ?: throw IllegalStateException("No se pudo escribir el archivo en Descargas")
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(savedUri, values, null, null)
-        } else {
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "PulsoMedia"
-            )
-            if (!dir.exists()) dir.mkdirs()
-            val dest = File(dir, fileName)
-            FileOutputStream(dest).use { out ->
-                FileInputStream(sourceFile).use { input -> input.copyTo(out) }
-            }
-            savedUri = Uri.fromFile(dest)
-        }
+        val savedUri = writeFileToStorage(sourceFile, fileName, mimeType)
 
         taskDao.markCompleted(
             id = taskId,
@@ -521,6 +545,54 @@ class MediaRepository(
             fileName = fileName,
             sizeBytes = fileSize
         )
+    }
+
+    private fun writeFileToStorage(
+        sourceFile: File,
+        fileName: String,
+        mimeType: String
+    ): Uri {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PulsoMedia")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val savedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("No se pudo crear el archivo en Descargas/PulsoMedia")
+            try {
+                resolver.openOutputStream(savedUri)?.use { out ->
+                    FileInputStream(sourceFile).use { input -> input.copyTo(out) }
+                } ?: throw IllegalStateException("No se pudo escribir el archivo en Descargas")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(savedUri, values, null, null)
+                return savedUri
+            } catch (e: Throwable) {
+                runCatching { resolver.delete(savedUri, null, null) }
+                throw e
+            }
+        } else {
+            val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+            val dir = File(baseDir, "PulsoMedia")
+            if (!dir.exists()) dir.mkdirs()
+            val dest = File(dir, fileName)
+            FileOutputStream(dest).use { out ->
+                FileInputStream(sourceFile).use { input -> input.copyTo(out) }
+            }
+            return FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                dest
+            )
+        }
+    }
+
+    private fun isSubtitleFile(file: File): Boolean {
+        val ext = file.extension.lowercase(Locale.ROOT)
+        return ext == "srt" || ext == "vtt" || ext == "ass" || ext == "ttml"
     }
 
     suspend fun cancelTask(taskId: Long) {
@@ -539,6 +611,15 @@ class MediaRepository(
 
     suspend fun resetForRetry(taskId: Long) {
         taskDao.updateState(taskId, DownloadStatus.QUEUED.name, 0, null)
+    }
+
+    private fun isHttp403Error(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("http error 403") ||
+            lowered.contains("403 forbidden") ||
+            lowered.contains("error 403") ||
+            lowered.contains("status 403") ||
+            lowered.contains("forbidden")
     }
 
     private fun isStrictMembersOnlyError(message: String): Boolean {

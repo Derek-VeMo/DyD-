@@ -152,20 +152,36 @@ fun UpdateDialogs(
                 title = { Text(stringResource(R.string.update_downloading)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        LinearProgressIndicator(
-                            progress = { state.progress / 100f },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(4.dp)),
-                            color = CrimsonCore,
-                            trackColor = ElevatedSlate
-                        )
-                        Text(
-                            text = "${state.progress}% • v${state.info.versionName}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (state.progress >= 0) {
+                            LinearProgressIndicator(
+                                progress = { state.progress / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = CrimsonCore,
+                                trackColor = ElevatedSlate
+                            )
+                            Text(
+                                text = "${state.progress}% • v${state.info.versionName}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = CrimsonCore,
+                                trackColor = ElevatedSlate
+                            )
+                            Text(
+                                text = "Descargando… • v${state.info.versionName}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 },
                 confirmButton = {}

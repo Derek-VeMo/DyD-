@@ -47,6 +47,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -125,7 +127,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
             viewModel.handleSharedText(sharedText)
         }
@@ -136,6 +138,7 @@ class MainActivity : ComponentActivity() {
 private fun PulsoRoot(viewModel: MainViewModel) {
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val uiScope = rememberCoroutineScope()
 
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
@@ -146,6 +149,7 @@ private fun PulsoRoot(viewModel: MainViewModel) {
     val downloadConfig by viewModel.downloadConfig.collectAsStateWithLifecycle()
     val showQuickMp3 by viewModel.showQuickMp3Dialog.collectAsStateWithLifecycle()
     val engineStatus by viewModel.engineStatus.collectAsStateWithLifecycle()
+    val isUpdatingEngine by viewModel.isUpdatingEngine.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
@@ -167,6 +171,10 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 context.startActivity(intent)
+            }.onFailure {
+                uiScope.launch {
+                    snackbarHostState.showSnackbar("No hay una app disponible para abrir este archivo.")
+                }
             }
         }
     }
@@ -185,7 +193,13 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                 putExtra(Intent.EXTRA_TEXT, task.sourceUrl)
             }
         }
-        context.startActivity(Intent.createChooser(shareIntent, task.title))
+        runCatching {
+            context.startActivity(Intent.createChooser(shareIntent, task.title))
+        }.onFailure {
+            uiScope.launch {
+                snackbarHostState.showSnackbar("No se pudo compartir este archivo.")
+            }
+        }
     }
 
     BoxWithConstraints(
@@ -335,9 +349,11 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
                                 engineStatus = engineStatus,
+                                isUpdatingEngine = isUpdatingEngine,
                                 onUpdateSettings = viewModel::updateSettings,
                                 onReinitEngine = viewModel::reinitEngine,
-                                onCheckUpdates = viewModel::checkForUpdates
+                                onUpdateEngine = viewModel::updateEngine,
+                                onCheckUpdates = { repo, token -> viewModel.checkForUpdates(repo, token) }
                             )
                         }
                     }

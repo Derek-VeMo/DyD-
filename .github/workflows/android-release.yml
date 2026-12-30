@@ -111,20 +111,25 @@ jobs:
           CERT_OUT=$("$APKSIGNER" verify --print-certs app-debug.apk)
           echo "$CERT_OUT"
           SHA256=$(echo "$CERT_OUT" | grep -m 1 "SHA-256 digest:" | awk '{print toupper($NF)}')
-          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          RELEASE_NOTES=$(git log -1 --pretty=%B | head -n 5 | tr '\n' ' ' | sed 's/"/\\"/g')
-          cat <<EOF > version.json
-          {
-            "versionCode": ${CI_VERSION_CODE},
-            "versionName": "${CI_VERSION_NAME}",
-            "buildSha": "${BUILD_SHA}",
-            "apkFileName": "app-debug.apk",
-            "apkUrl": "https://github.com/${REPO}/releases/latest/download/app-debug.apk",
-            "sha256": "${SHA256}",
-            "releaseNotes": "${RELEASE_NOTES}",
-            "publishedAt": "${PUBLISHED_AT}"
+          export SHA256
+          export PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          export RELEASE_NOTES=$(git log -1 --pretty=%B | head -n 5)
+          python3 - <<'PY'
+          import json, os
+          repo = os.environ["REPO"]
+          payload = {
+              "versionCode": int(os.environ["CI_VERSION_CODE"]),
+              "versionName": os.environ["CI_VERSION_NAME"],
+              "buildSha": os.environ["BUILD_SHA"],
+              "apkFileName": "app-debug.apk",
+              "apkUrl": f"https://github.com/{repo}/releases/latest/download/app-debug.apk",
+              "sha256": os.environ.get("SHA256", ""),
+              "releaseNotes": os.environ.get("RELEASE_NOTES", "").strip() or "Nueva compilación disponible.",
+              "publishedAt": os.environ["PUBLISHED_AT"],
           }
-          EOF
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False, indent=2)
+          PY
           cat version.json
 
       - name: Publish GitHub Release
@@ -135,7 +140,7 @@ jobs:
           body: |
             Nueva compilación de **Pulso Media** (`v${{ steps.version.outputs.version_name }}` · `${{ steps.version.outputs.build_sha }}`).
             Descarga directa: [app-debug.apk](https://github.com/${{ github.repository }}/releases/latest/download/app-debug.apk)
-          make_latest: true
+          make_latest: "true"
           files: |
             app-debug.apk
             version.json
