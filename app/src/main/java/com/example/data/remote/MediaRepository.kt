@@ -318,16 +318,47 @@ class MediaRepository(
             720
         }
 
-        // Fallback extractor strategies to bypass stale/blocked YouTube 403 clients
-        val strategies: List<String?> = listOf(
-            null,
-            "youtube:player_client=android",
-            "youtube:player_client=tv,web_embedded"
+        val qjsPath = findQuickJsBinaryPath()
+        var disableJsRuntimeFlags = false
+        var disableRemoteComponents = false
+
+        // Multi-strategy fallback: QuickJS + EJS default -> android/web -> ios/mweb -> tv/web_embedded -> unconstrained raw fallback
+        val strategies = listOf(
+            DownloadStrategy(
+                extractorArgs = null,
+                useQuickJs = true,
+                allowUnconstrainedFormat = false,
+                forceMp4Merge = true
+            ),
+            DownloadStrategy(
+                extractorArgs = "youtube:player_client=android,web",
+                useQuickJs = true,
+                allowUnconstrainedFormat = false,
+                forceMp4Merge = true
+            ),
+            DownloadStrategy(
+                extractorArgs = "youtube:player_client=ios,mweb",
+                useQuickJs = true,
+                allowUnconstrainedFormat = false,
+                forceMp4Merge = true
+            ),
+            DownloadStrategy(
+                extractorArgs = "youtube:player_client=tv,web_embedded",
+                useQuickJs = true,
+                allowUnconstrainedFormat = true,
+                forceMp4Merge = true
+            ),
+            DownloadStrategy(
+                extractorArgs = "youtube:player_client=android_vr,android",
+                useQuickJs = false,
+                allowUnconstrainedFormat = true,
+                forceMp4Merge = false
+            )
         )
 
         var lastError: String? = null
 
-        for ((index, extractorArgs) in strategies.withIndex()) {
+        for ((index, strategy) in strategies.withIndex()) {
             val latestBeforeAttempt = taskDao.getById(taskId)
             if (latestBeforeAttempt == null || latestBeforeAttempt.parsedStatus == DownloadStatus.CANCELLED) {
                 workDir.deleteRecursively()
@@ -343,7 +374,9 @@ class MediaRepository(
                 isAudio = isAudio,
                 bitrate = bitrate,
                 height = height,
-                extractorArgs = extractorArgs
+                strategy = strategy,
+                qjsPath = if (disableJsRuntimeFlags) null else qjsPath,
+                useRemoteComponents = strategy.useQuickJs && !disableJsRuntimeFlags && !disableRemoteComponents
             )
 
             var lastSavedProgress = -1
@@ -443,8 +476,33 @@ class MediaRepository(
                     return@withContext
                 }
 
-                val isForbidden = isHttp403Error(msg)
-                if (isForbidden) {
+                if (isUnknownOptionError(msg)) {
+                    val lower = msg.lowercase(Locale.ROOT)
+                    if (lower.contains("remote-components")) {
+                        disableRemoteComponents = true
+                    } else {
+                        disableJsRuntimeFlags = true
+                        disableRemoteComponents = true
+                    }
+                    if (autoUpdatedThisSession.compareAndSet(false, true)) {
+                        taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 4, null)
+                        val updateResult = updateEngineBinary(forceNightly = true)
+                        if (updateResult.isFailure) {
+                            autoUpdatedThisSession.set(false)
+                        } else {
+                            // Updated yt-dlp supports modern JS/EJS flags
+                            disableJsRuntimeFlags = false
+                            disableRemoteComponents = false
+                        }
+                    }
+                    continue
+                }
+
+                val shouldRetryWithFallback = isHttp403Error(msg) ||
+                    isFormatNotAvailableError(msg) ||
+                    isJsChallengeError(msg)
+
+                if (shouldRetryWithFallback) {
                     clearYtDlpCache()
                     if (autoUpdatedThisSession.compareAndSet(false, true)) {
                         taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 4, null)
@@ -453,11 +511,11 @@ class MediaRepository(
                             autoUpdatedThisSession.set(false)
                         }
                     }
-                    // Continue loop to next client fallback strategy!
+                    // Continue loop to next client/format fallback strategy
                     continue
                 }
 
-                // Non-403 fatal error: stop retrying
+                // Non-retryable fatal error: stop retrying
                 break
             }
         }
@@ -466,10 +524,27 @@ class MediaRepository(
         val finalMsg = when {
             lastError != null && isHttp403Error(lastError) ->
                 "YouTube devolvió HTTP 403. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
+            lastError != null && isFormatNotAvailableError(lastError) ->
+                "No se encontró un formato compatible para este video. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
+            lastError != null && isJsChallengeError(lastError) ->
+                "No se pudo resolver la verificación de YouTube. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
             else -> (lastError ?: "No se pudo completar la descarga.").take(220)
         }
         taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, finalMsg)
         }
+    }
+
+    private data class DownloadStrategy(
+        val extractorArgs: String?,
+        val useQuickJs: Boolean,
+        val allowUnconstrainedFormat: Boolean,
+        val forceMp4Merge: Boolean = true
+    )
+
+    private fun findQuickJsBinaryPath(): String? {
+        val libDir = context.applicationInfo.nativeLibraryDir ?: return null
+        val candidate = File(libDir, "libqjs.so")
+        return candidate.takeIf { it.exists() }?.absolutePath
     }
 
     private fun buildDownloadRequest(
@@ -478,7 +553,9 @@ class MediaRepository(
         isAudio: Boolean,
         bitrate: Int,
         height: Int,
-        extractorArgs: String?
+        strategy: DownloadStrategy,
+        qjsPath: String?,
+        useRemoteComponents: Boolean
     ): YoutubeDLRequest = YoutubeDLRequest(task.sourceUrl).apply {
         addOption("-o", "${workDir.absolutePath}/%(title).100s.%(ext)s")
         addOption("--no-playlist")
@@ -491,8 +568,15 @@ class MediaRepository(
         addOption("--retries", "3")
         addOption("--fragment-retries", "3")
 
-        if (!extractorArgs.isNullOrBlank()) {
-            addOption("--extractor-args", extractorArgs)
+        if (strategy.useQuickJs && !qjsPath.isNullOrBlank()) {
+            addOption("--js-runtimes", "quickjs:$qjsPath")
+        }
+        if (useRemoteComponents) {
+            addOption("--remote-components", "ejs:github")
+        }
+
+        if (!strategy.extractorArgs.isNullOrBlank()) {
+            addOption("--extractor-args", strategy.extractorArgs)
         }
 
         if (task.liveModeLabel == "DVR") {
@@ -500,7 +584,9 @@ class MediaRepository(
         }
 
         if (isAudio) {
-            addOption("-f", "bestaudio/best")
+            if (!strategy.allowUnconstrainedFormat) {
+                addOption("-f", "ba/bestaudio/b/best")
+            }
             addOption("-x")
             addOption("--audio-format", "mp3")
             addOption("--audio-quality", "${bitrate}K")
@@ -508,13 +594,20 @@ class MediaRepository(
             val trackLang = task.audioTrackLabel.takeIf {
                 it.isNotBlank() && !it.equals("Audio original", ignoreCase = true)
             }
-            val formatExpr = if (trackLang != null) {
-                "bestvideo[height<=$height]+bestaudio[language=$trackLang]/bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
-            } else {
-                "bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
+            val formatExpr = when {
+                !strategy.forceMp4Merge && strategy.allowUnconstrainedFormat -> null
+                strategy.allowUnconstrainedFormat -> "bv*+ba/b/best/18"
+                trackLang != null ->
+                    "bv*[height<=$height]+ba[language^=$trackLang]/bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b/best"
+                else ->
+                    "bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b/best"
             }
-            addOption("-f", formatExpr)
-            addOption("--merge-output-format", "mp4")
+            if (formatExpr != null) {
+                addOption("-f", formatExpr)
+            }
+            if (strategy.forceMp4Merge) {
+                addOption("--merge-output-format", "mp4")
+            }
 
             if (!task.subtitleLanguage.isNullOrBlank()) {
                 addOption("--write-subs")
@@ -620,6 +713,28 @@ class MediaRepository(
             lowered.contains("error 403") ||
             lowered.contains("status 403") ||
             lowered.contains("forbidden")
+    }
+
+    private fun isFormatNotAvailableError(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("requested format is not available") ||
+            lowered.contains("no video formats found") ||
+            lowered.contains("only images are available")
+    }
+
+    private fun isUnknownOptionError(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("no such option") ||
+            lowered.contains("unrecognized arguments")
+    }
+
+    private fun isJsChallengeError(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("n challenge") ||
+            lowered.contains("signature solving failed") ||
+            lowered.contains("javascript runtime") ||
+            lowered.contains("js runtime") ||
+            lowered.contains("ejs")
     }
 
     private fun isStrictMembersOnlyError(message: String): Boolean {
