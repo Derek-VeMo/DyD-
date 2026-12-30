@@ -143,6 +143,7 @@ dependencies {
   implementation(libs.retrofit)
   implementation(libs.youtubedl.android.library)
   implementation(libs.youtubedl.android.ffmpeg)
+  implementation(libs.youtubedl.android.aria2c)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

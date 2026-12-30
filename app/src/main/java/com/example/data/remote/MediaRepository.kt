@@ -21,6 +21,7 @@ import com.example.data.model.PlaylistEntry
 import com.example.data.model.SubtitleOption
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
@@ -61,6 +62,9 @@ class MediaRepository(
 
     private val autoUpdatedThisSession = AtomicBoolean(false)
 
+    @Volatile
+    private var aria2cAvailable = false
+
     private val _engineStatus = MutableStateFlow<EngineStatus>(EngineStatus.Initializing)
     val engineStatus: StateFlow<EngineStatus> = _engineStatus.asStateFlow()
 
@@ -89,6 +93,10 @@ class MediaRepository(
             runCatching {
                 YoutubeDL.getInstance().init(context)
                 FFmpeg.getInstance().init(context)
+                aria2cAvailable = runCatching {
+                    Aria2c.getInstance().init(context)
+                    true
+                }.getOrDefault(false)
                 val version = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull()
                     ?.takeIf { it.isNotBlank() } ?: "integrado"
                 _engineStatus.value = EngineStatus.Ready(version)
@@ -319,8 +327,10 @@ class MediaRepository(
         }
 
         val qjsPath = findQuickJsBinaryPath()
+        val isLiveTask = task.parsedMediaKind == MediaKind.LIVE
         var disableJsRuntimeFlags = false
         var disableRemoteComponents = false
+        var disableAria2c = !aria2cAvailable || isLiveTask
 
         // Multi-strategy fallback: QuickJS + EJS default -> android/web -> ios/mweb -> tv/web_embedded -> unconstrained raw fallback
         val strategies = listOf(
@@ -368,6 +378,7 @@ class MediaRepository(
             // Clean partial files between retries
             workDir.listFiles()?.forEach { it.delete() }
 
+            val useAria2cForAttempt = !disableAria2c && strategy.allowAria2c
             val request = buildDownloadRequest(
                 task = task,
                 workDir = workDir,
@@ -376,7 +387,9 @@ class MediaRepository(
                 height = height,
                 strategy = strategy,
                 qjsPath = if (disableJsRuntimeFlags) null else qjsPath,
-                useRemoteComponents = strategy.useQuickJs && !disableJsRuntimeFlags && !disableRemoteComponents
+                useRemoteComponents = strategy.useQuickJs && !disableJsRuntimeFlags && !disableRemoteComponents,
+                useAria2c = useAria2cForAttempt,
+                forceIpv4 = index > 0
             )
 
             var lastSavedProgress = -1
@@ -498,12 +511,24 @@ class MediaRepository(
                     continue
                 }
 
-                val shouldRetryWithFallback = isHttp403Error(msg) ||
+                if (isAria2cError(msg) && !disableAria2c) {
+                    disableAria2c = true
+                    continue
+                }
+
+                val isForbidden = isHttp403Error(msg)
+                val shouldRetryWithFallback = isForbidden ||
                     isFormatNotAvailableError(msg) ||
                     isJsChallengeError(msg)
 
                 if (shouldRetryWithFallback) {
-                    clearYtDlpCache()
+                    // Only wipe yt-dlp cache on HTTP 403 so player JS stays cached across normal downloads
+                    if (isForbidden) {
+                        clearYtDlpCache()
+                        if (!disableAria2c) {
+                            disableAria2c = true
+                        }
+                    }
                     if (autoUpdatedThisSession.compareAndSet(false, true)) {
                         taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 4, null)
                         val updateResult = updateEngineBinary(forceNightly = true)
@@ -538,7 +563,8 @@ class MediaRepository(
         val extractorArgs: String?,
         val useQuickJs: Boolean,
         val allowUnconstrainedFormat: Boolean,
-        val forceMp4Merge: Boolean = true
+        val forceMp4Merge: Boolean = true,
+        val allowAria2c: Boolean = true
     )
 
     private fun findQuickJsBinaryPath(): String? {
@@ -555,18 +581,37 @@ class MediaRepository(
         height: Int,
         strategy: DownloadStrategy,
         qjsPath: String?,
-        useRemoteComponents: Boolean
+        useRemoteComponents: Boolean,
+        useAria2c: Boolean,
+        forceIpv4: Boolean
     ): YoutubeDLRequest = YoutubeDLRequest(task.sourceUrl).apply {
         addOption("-o", "${workDir.absolutePath}/%(title).100s.%(ext)s")
         addOption("--no-playlist")
         addOption("--no-warnings")
         addOption("--no-mtime")
         addOption("--no-check-certificates")
-        addOption("--geo-bypass")
-        addOption("--force-ipv4")
+        addOption("--continue")
         addOption("--socket-timeout", "15")
-        addOption("--retries", "3")
-        addOption("--fragment-retries", "3")
+        addOption("--retries", "4")
+        addOption("--fragment-retries", "4")
+
+        if (forceIpv4) {
+            addOption("--force-ipv4")
+        }
+
+        if (useAria2c) {
+            addOption("--downloader", "libaria2c.so")
+            addOption(
+                "--downloader-args",
+                "aria2c:--min-split-size=1M --max-connection-per-server=8 --split=8 --max-concurrent-downloads=8 --file-allocation=none --summary-interval=1 --retry-wait=2 --max-tries=5"
+            )
+        } else {
+            // Native chunked parallel fragment settings to avoid YouTube single-stream throttling
+            addOption("--concurrent-fragments", "6")
+            addOption("--http-chunk-size", "10M")
+            addOption("--buffer-size", "64K")
+            addOption("--throttled-rate", "100K")
+        }
 
         if (strategy.useQuickJs && !qjsPath.isNullOrBlank()) {
             addOption("--js-runtimes", "quickjs:$qjsPath")
@@ -585,7 +630,7 @@ class MediaRepository(
 
         if (isAudio) {
             if (!strategy.allowUnconstrainedFormat) {
-                addOption("-f", "ba/bestaudio/b/best")
+                addOption("-f", "ba[ext=m4a]/ba/bestaudio/b/best")
             }
             addOption("-x")
             addOption("--audio-format", "mp3")
@@ -598,9 +643,9 @@ class MediaRepository(
                 !strategy.forceMp4Merge && strategy.allowUnconstrainedFormat -> null
                 strategy.allowUnconstrainedFormat -> "bv*+ba/b/best/18"
                 trackLang != null ->
-                    "bv*[height<=$height]+ba[language^=$trackLang]/bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b/best"
+                    "bv*[ext=mp4][vcodec^=avc1][height<=$height]+ba[ext=m4a][language^=$trackLang]/bv*[ext=mp4][height<=$height]+ba[ext=m4a][language^=$trackLang]/bv*[height<=$height]+ba[language^=$trackLang]/bv*[ext=mp4][vcodec^=avc1][height<=$height]+ba[ext=m4a]/bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b/best"
                 else ->
-                    "bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b/best"
+                    "bv*[ext=mp4][vcodec^=avc1][height<=$height]+ba[ext=m4a]/bv*[ext=mp4][height<=$height]+ba[ext=m4a]/b[ext=mp4][height<=$height]/bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b/best"
             }
             if (formatExpr != null) {
                 addOption("-f", formatExpr)
@@ -657,7 +702,7 @@ class MediaRepository(
                 ?: throw IllegalStateException("No se pudo crear el archivo en Descargas/PulsoMedia")
             try {
                 resolver.openOutputStream(savedUri)?.use { out ->
-                    FileInputStream(sourceFile).use { input -> input.copyTo(out) }
+                    FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 64 * 1024) }
                 } ?: throw IllegalStateException("No se pudo escribir el archivo en Descargas")
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
@@ -673,7 +718,7 @@ class MediaRepository(
             if (!dir.exists()) dir.mkdirs()
             val dest = File(dir, fileName)
             FileOutputStream(dest).use { out ->
-                FileInputStream(sourceFile).use { input -> input.copyTo(out) }
+                FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 64 * 1024) }
             }
             return FileProvider.getUriForFile(
                 context,
@@ -726,6 +771,13 @@ class MediaRepository(
         val lowered = message.lowercase(Locale.ROOT)
         return lowered.contains("no such option") ||
             lowered.contains("unrecognized arguments")
+    }
+
+    private fun isAria2cError(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("aria2c") ||
+            lowered.contains("external downloader") ||
+            lowered.contains("libaria2c")
     }
 
     private fun isJsChallengeError(message: String): Boolean {

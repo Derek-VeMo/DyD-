@@ -60,17 +60,13 @@ class AppUpdater(private val context: Context) {
         }
 
         val diagnostics = mutableListOf<String>()
+        var releaseCountSeen: Int? = null
 
         val info = (if (token.isBlank()) fetchFromVersionJson(repo, diagnostics) else null)
             ?: fetchFromLatestRelease(repo, token, diagnostics)
-            ?: fetchFromReleasesList(repo, token, diagnostics)
+            ?: fetchFromReleasesList(repo, token, diagnostics) { count -> releaseCountSeen = count }
             ?: return@withContext UpdateState.Error(
-                buildString {
-                    append("No se encontraron releases compatibles en $repo.")
-                    if (diagnostics.isNotEmpty()) {
-                        append("\nDetalle: ${diagnostics.distinct().take(2).joinToString(" • ")}")
-                    }
-                }
+                diagnoseUpdateFailure(repo, token, diagnostics, releaseCountSeen)
             )
 
         val installedVersionCode = getInstalledVersionCode()
@@ -159,10 +155,11 @@ class AppUpdater(private val context: Context) {
     private fun fetchFromReleasesList(
         repo: String,
         token: String,
-        diagnostics: MutableList<String>
+        diagnostics: MutableList<String>,
+        onReleaseCount: (Int) -> Unit = {}
     ): UpdateInfo? = runCatching {
         val req = Request.Builder()
-            .url("https://api.github.com/repos/$repo/releases?per_page=5")
+            .url("https://api.github.com/repos/$repo/releases?per_page=10")
             .applyGitHubApiHeaders(token)
             .build()
         client.newCall(req).execute().use { res ->
@@ -171,10 +168,11 @@ class AppUpdater(private val context: Context) {
                 return@use null
             }
             val array = JSONArray(res.body?.string().orEmpty())
+            onReleaseCount(array.length())
             for (i in 0 until array.length()) {
                 val release = array.getJSONObject(i)
                 if (release.optBoolean("draft", false)) continue
-                val parsed = parseGitHubReleaseJson(release, token, "releases?per_page=5")
+                val parsed = parseGitHubReleaseJson(release, token, "releases?per_page=10")
                 if (parsed != null) return@use parsed
             }
             null
@@ -182,6 +180,41 @@ class AppUpdater(private val context: Context) {
     }.onFailure {
         diagnostics.add("releases: ${it.localizedMessage ?: "sin red"}")
     }.getOrNull()
+
+    private fun diagnoseUpdateFailure(
+        repo: String,
+        token: String,
+        diagnostics: List<String>,
+        releaseCountSeen: Int?
+    ): String {
+        val repoStatusCode = runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$repo")
+                .applyGitHubApiHeaders(token)
+                .build()
+            client.newCall(req).execute().use { it.code }
+        }.getOrNull()
+
+        val summary = when {
+            repoStatusCode == 404 && token.isBlank() ->
+                "GitHub devolvió HTTP 404 para $repo. Si el repositorio es privado, hazlo público en GitHub o agrega un Token de GitHub en Ajustes (permiso Contents: Read). Si es público, revisa que el nombre sea exacto."
+            repoStatusCode == 404 && token.isNotBlank() ->
+                "No se encontró $repo con el token actual (HTTP 404). Verifica el nombre del repositorio y que el token tenga permiso Contents: Read."
+            repoStatusCode == 401 ->
+                "GitHub rechazó el token (HTTP 401). Genera uno nuevo con permiso Contents: Read y vuelve a guardarlo en Ajustes."
+            repoStatusCode == 403 ->
+                "GitHub bloqueó la consulta (HTTP 403). Es posible que se haya alcanzado el límite temporal de peticiones o que el token no tenga permisos."
+            repoStatusCode == 200 && releaseCountSeen == 0 ->
+                "El repositorio $repo es accesible, pero aún no tiene releases publicados. Revisa la pestaña Actions en GitHub."
+            repoStatusCode == 200 && (releaseCountSeen ?: 0) > 0 ->
+                "Se encontraron releases en $repo, pero ninguno contiene un archivo .apk descargable."
+            else ->
+                "No se encontraron releases compatibles en $repo."
+        }
+
+        val detail = diagnostics.distinct().take(3).joinToString(" • ")
+        return if (detail.isNotBlank()) "$summary\nDetalle: $detail" else summary
+    }
 
     private fun parseGitHubReleaseJson(json: JSONObject, token: String, source: String): UpdateInfo? {
         val tagName = json.optString("tag_name")
@@ -483,6 +516,7 @@ class AppUpdater(private val context: Context) {
     private fun Request.Builder.applyGitHubApiHeaders(token: String): Request.Builder {
         header("User-Agent", "PulsoMedia-Android/${BuildConfig.VERSION_NAME}")
         header("Accept", "application/vnd.github+json")
+        header("X-GitHub-Api-Version", "2022-11-28")
         header("Cache-Control", "no-cache")
         if (token.isNotBlank()) header("Authorization", "Bearer $token")
         return this

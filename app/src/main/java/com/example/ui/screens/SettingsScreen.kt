@@ -371,6 +371,12 @@ fun SettingsScreen(
                     )
                 )
 
+                Text(
+                    text = "Si tu repositorio es privado, GitHub devuelve HTTP 404 sin token. Hazlo público o usa un token con permiso Contents: Read.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
