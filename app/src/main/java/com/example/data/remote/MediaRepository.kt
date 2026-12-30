@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import com.example.data.local.DownloadTaskDao
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.model.AppSettings
@@ -13,36 +14,50 @@ import com.example.data.model.AudioTrackOption
 import com.example.data.model.Availability
 import com.example.data.model.DownloadFormat
 import com.example.data.model.DownloadStatus
+import com.example.data.model.EngineStatus
 import com.example.data.model.MediaInfo
 import com.example.data.model.MediaKind
 import com.example.data.model.PlaylistEntry
-import com.example.data.model.ServerConnectionState
 import com.example.data.model.SubtitleOption
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class MediaRepository(
     private val context: Context,
     private val taskDao: DownloadTaskDao
 ) {
-    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val initMutex = Mutex()
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _engineStatus = MutableStateFlow<EngineStatus>(EngineStatus.Initializing)
+    val engineStatus: StateFlow<EngineStatus> = _engineStatus.asStateFlow()
 
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
     private val moshi: Moshi = Moshi.Builder()
@@ -50,35 +65,31 @@ class MediaRepository(
         .build()
 
     private val oEmbedAdapter = moshi.adapter(OEmbedResponse::class.java)
-    private val healthAdapter = moshi.adapter(BackendHealthResponse::class.java)
-    private val infoReqAdapter = moshi.adapter(BackendInfoRequest::class.java)
-    private val infoResAdapter = moshi.adapter(BackendInfoResponse::class.java)
-    private val jobReqAdapter = moshi.adapter(BackendCreateJobRequest::class.java)
-    private val jobResAdapter = moshi.adapter(BackendJobResponse::class.java)
 
     val tasksFlow: Flow<List<DownloadTaskEntity>> = taskDao.observeAll()
 
-    suspend fun testBackendConnection(baseUrl: String): ServerConnectionState = withContext(Dispatchers.IO) {
-        val cleanUrl = baseUrl.trim().trimEnd('/')
-        if (cleanUrl.isBlank()) return@withContext ServerConnectionState.NotConfigured
-        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
-            return@withContext ServerConnectionState.Error("La URL debe empezar con https:// o http://")
-        }
-        runCatching {
-            val req = Request.Builder()
-                .url("$cleanUrl/api/health")
-                .get()
-                .build()
-            okHttpClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) {
-                    return@withContext ServerConnectionState.Error("HTTP ${res.code}: servidor no disponible")
-                }
-                val body = res.body?.string().orEmpty()
-                val dto = runCatching { healthAdapter.fromJson(body) }.getOrNull()
-                ServerConnectionState.Connected(dto?.version ?: "OK")
+    init {
+        repoScope.launch { ensureEngineReady() }
+    }
+
+    suspend fun ensureEngineReady(): Boolean = withContext(Dispatchers.IO) {
+        if (_engineStatus.value is EngineStatus.Ready) return@withContext true
+        initMutex.withLock {
+            if (_engineStatus.value is EngineStatus.Ready) return@withContext true
+            _engineStatus.value = EngineStatus.Initializing
+            runCatching {
+                YoutubeDL.getInstance().init(context)
+                FFmpeg.getInstance().init(context)
+                val version = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() } ?: "integrado"
+                _engineStatus.value = EngineStatus.Ready(version)
+                true
+            }.getOrElse { err ->
+                _engineStatus.value = EngineStatus.Error(
+                    err.localizedMessage ?: "No se pudo inicializar el motor local."
+                )
+                false
             }
-        }.getOrElse { err ->
-            ServerConnectionState.Error(err.localizedMessage ?: "No se pudo conectar al servidor")
         }
     }
 
@@ -88,31 +99,44 @@ class MediaRepository(
             return@withContext Result.failure(IllegalArgumentException("URL de YouTube no válida"))
         }
 
-        val backendUrl = settings.backendBaseUrl.trim().trimEnd('/')
-        if (backendUrl.isNotBlank()) {
-            val backendResult = fetchInfoFromBackend(backendUrl, normalizedUrl)
-            if (backendResult.isSuccess) return@withContext backendResult
+        val engineReady = ensureEngineReady()
+        if (engineReady) {
+            val localResult = runCatching { extractInfoOnDevice(normalizedUrl) }
+            if (localResult.isSuccess) return@withContext localResult
+
+            val errMsg = localResult.exceptionOrNull()?.localizedMessage.orEmpty()
+            if (isStrictMembersOnlyError(errMsg)) {
+                return@withContext Result.success(
+                    MediaInfo(
+                        url = normalizedUrl,
+                        title = "Contenido exclusivo para miembros",
+                        channel = "YouTube",
+                        thumbnailUrl = YouTubeUrlParser.thumbnailUrlForVideo(normalizedUrl),
+                        durationLabel = "--:--",
+                        kind = MediaKind.VIDEO,
+                        availability = Availability.MEMBERS_ONLY,
+                        isPreviewOnly = false,
+                        membersOnlyReason = "YouTube exige una cuenta con membresía activa para acceder a este video."
+                    )
+                )
+            }
         }
 
-        // Fallback: real public preview using YouTube oEmbed
+        // Fast fallback preview via YouTube oEmbed while preserving direct download capability
         val oEmbed = fetchOEmbedPreview(normalizedUrl)
         val detectedKind = YouTubeUrlParser.detectKind(normalizedUrl)
-        val fallbackTitle = when {
-            oEmbed?.title?.isNotBlank() == true -> oEmbed.title
-            detectedKind == MediaKind.PLAYLIST -> "Lista de reproducción de YouTube"
-            detectedKind == MediaKind.LIVE -> "Transmisión en vivo de YouTube"
-            else -> "Video de YouTube"
-        }
-        val fallbackChannel = oEmbed?.author_name?.takeIf { it.isNotBlank() } ?: "YouTube"
-        val fallbackThumb = oEmbed?.thumbnail_url?.takeIf { it.isNotBlank() }
-            ?: YouTubeUrlParser.thumbnailUrlForVideo(normalizedUrl)
-
         Result.success(
             MediaInfo(
                 url = normalizedUrl,
-                title = fallbackTitle,
-                channel = fallbackChannel,
-                thumbnailUrl = fallbackThumb,
+                title = oEmbed?.title?.takeIf { it.isNotBlank() }
+                    ?: when (detectedKind) {
+                        MediaKind.PLAYLIST -> "Lista de reproducción de YouTube"
+                        MediaKind.LIVE -> "Transmisión en vivo de YouTube"
+                        MediaKind.VIDEO -> "Video de YouTube"
+                    },
+                channel = oEmbed?.author_name?.takeIf { it.isNotBlank() } ?: "YouTube",
+                thumbnailUrl = oEmbed?.thumbnail_url?.takeIf { it.isNotBlank() }
+                    ?: YouTubeUrlParser.thumbnailUrlForVideo(normalizedUrl),
                 durationLabel = when (detectedKind) {
                     MediaKind.LIVE -> "EN VIVO"
                     MediaKind.PLAYLIST -> "LISTA"
@@ -120,7 +144,7 @@ class MediaRepository(
                 },
                 kind = detectedKind,
                 availability = Availability.PUBLIC,
-                isPreviewOnly = backendUrl.isBlank(),
+                isPreviewOnly = false,
                 availableResolutions = MediaInfo.DEFAULT_RESOLUTIONS,
                 availableBitrates = MediaInfo.DEFAULT_BITRATES,
                 audioTracks = MediaInfo.DEFAULT_AUDIO_TRACKS,
@@ -129,60 +153,156 @@ class MediaRepository(
         )
     }
 
-    private fun fetchInfoFromBackend(baseUrl: String, targetUrl: String): Result<MediaInfo> = runCatching {
-        val jsonBody = infoReqAdapter.toJson(BackendInfoRequest(targetUrl))
-        val req = Request.Builder()
-            .url("$baseUrl/api/info")
-            .post(jsonBody.toRequestBody(jsonMediaType))
-            .build()
-        okHttpClient.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) {
-                throw IllegalStateException("Backend HTTP ${res.code}")
+    private fun extractInfoOnDevice(url: String): MediaInfo {
+        val request = YoutubeDLRequest(url).apply {
+            addOption("--dump-single-json")
+            addOption("--flat-playlist")
+            addOption("--no-warnings")
+            addOption("--skip-download")
+            addOption("--extractor-args", "youtube:player_client=android_vr,ios,mweb,web")
+        }
+
+        val response = YoutubeDL.getInstance().execute(request)
+        val json = JSONObject(response.out.trim())
+        val type = json.optString("_type")
+
+        if (type == "playlist") {
+            val entriesArray = json.optJSONArray("entries")
+            val entries = mutableListOf<PlaylistEntry>()
+            if (entriesArray != null) {
+                val limit = minOf(entriesArray.length(), 150)
+                for (i in 0 until limit) {
+                    val item = entriesArray.optJSONObject(i) ?: continue
+                    val id = item.optString("id").ifBlank { "item_$i" }
+                    val rawItemUrl = item.optString("url")
+                    val itemUrl = if (rawItemUrl.startsWith("http")) {
+                        rawItemUrl
+                    } else {
+                        "https://www.youtube.com/watch?v=$id"
+                    }
+                    val availRaw = item.optString("availability").lowercase(Locale.ROOT)
+                    val availability = if (availRaw == "subscriber_only" || availRaw == "premium_only") {
+                        Availability.MEMBERS_ONLY
+                    } else {
+                        Availability.PUBLIC
+                    }
+                    entries.add(
+                        PlaylistEntry(
+                            id = id,
+                            url = itemUrl,
+                            title = item.optString("title").ifBlank { "Video de la lista" },
+                            channel = item.optString("uploader").ifBlank {
+                                item.optString("channel").ifBlank { "YouTube" }
+                            },
+                            durationLabel = formatDuration(item.optLong("duration", 0L), false),
+                            thumbnailUrl = if (id.length == 11) {
+                                "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+                            } else {
+                                null
+                            },
+                            availability = availability
+                        )
+                    )
+                }
             }
-            val body = res.body?.string().orEmpty()
-            val dto = infoResAdapter.fromJson(body) ?: throw IllegalStateException("Respuesta inválida")
-            val kind = runCatching { MediaKind.valueOf(dto.kind.uppercase()) }.getOrDefault(YouTubeUrlParser.detectKind(targetUrl))
-            val availability = runCatching { Availability.valueOf(dto.availability.uppercase()) }
-                .getOrDefault(Availability.PUBLIC)
 
-            val audioTracks = dto.audioTracks?.map {
-                AudioTrackOption(it.id, it.label, it.languageCode, it.isOriginal)
-            }?.takeIf { it.isNotEmpty() } ?: MediaInfo.DEFAULT_AUDIO_TRACKS
-
-            val subtitles = dto.subtitles?.map {
-                SubtitleOption(it.languageCode, it.label, it.isAutoGenerated)
-            }?.takeIf { it.isNotEmpty() } ?: MediaInfo.DEFAULT_SUBTITLES
-
-            val entries = dto.playlistEntries?.map { item ->
-                PlaylistEntry(
-                    id = item.id,
-                    url = item.url,
-                    title = item.title,
-                    channel = item.channel.ifBlank { "YouTube" },
-                    durationLabel = item.durationLabel,
-                    thumbnailUrl = item.thumbnailUrl,
-                    availability = runCatching { Availability.valueOf(item.availability.uppercase()) }
-                        .getOrDefault(Availability.PUBLIC)
-                )
-            } ?: emptyList()
-
-            MediaInfo(
-                url = dto.url ?: targetUrl,
-                title = dto.title ?: "Contenido multimedia",
-                channel = dto.channel ?: "YouTube",
-                thumbnailUrl = dto.thumbnailUrl ?: YouTubeUrlParser.thumbnailUrlForVideo(targetUrl),
-                durationLabel = dto.durationLabel ?: if (kind == MediaKind.LIVE) "EN VIVO" else "--:--",
-                kind = kind,
-                availability = availability,
+            return MediaInfo(
+                url = url,
+                title = json.optString("title").ifBlank { "Lista de reproducción" },
+                channel = json.optString("uploader").ifBlank {
+                    json.optString("channel").ifBlank { "YouTube" }
+                },
+                thumbnailUrl = entries.firstOrNull()?.thumbnailUrl,
+                durationLabel = "${entries.size} ítems",
+                kind = MediaKind.PLAYLIST,
+                availability = Availability.PUBLIC,
                 isPreviewOnly = false,
-                availableResolutions = dto.resolutions?.takeIf { it.isNotEmpty() } ?: MediaInfo.DEFAULT_RESOLUTIONS,
-                availableBitrates = dto.bitrates?.takeIf { it.isNotEmpty() } ?: MediaInfo.DEFAULT_BITRATES,
-                audioTracks = audioTracks,
-                subtitles = subtitles,
-                playlistEntries = entries,
-                membersOnlyReason = dto.membersOnlyReason
+                availableResolutions = MediaInfo.DEFAULT_RESOLUTIONS,
+                availableBitrates = MediaInfo.DEFAULT_BITRATES,
+                audioTracks = MediaInfo.DEFAULT_AUDIO_TRACKS,
+                subtitles = MediaInfo.DEFAULT_SUBTITLES,
+                playlistEntries = entries
             )
         }
+
+        val isLive = json.optBoolean("is_live", false)
+        val availRaw = json.optString("availability").lowercase(Locale.ROOT)
+        val availability = if (availRaw == "subscriber_only" || availRaw == "premium_only") {
+            Availability.MEMBERS_ONLY
+        } else {
+            Availability.PUBLIC
+        }
+
+        val heights = sortedSetOf<Int>()
+        val audioTracks = mutableListOf(
+            AudioTrackOption(id = "orig", label = "Audio original", languageCode = "orig", isOriginal = true)
+        )
+        val seenLangs = mutableSetOf("orig")
+
+        val formats = json.optJSONArray("formats")
+        if (formats != null) {
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val vcodec = f.optString("vcodec", "none")
+                val acodec = f.optString("acodec", "none")
+                val height = f.optInt("height", 0)
+                if (vcodec != "none" && height in setOf(360, 480, 720, 1080, 1440, 2160)) {
+                    heights.add(height)
+                }
+                val lang = f.optString("language")
+                if (acodec != "none" && lang.isNotBlank() && seenLangs.add(lang)) {
+                    val note = f.optString("language_note").ifBlank { lang.uppercase(Locale.ROOT) }
+                    audioTracks.add(AudioTrackOption(id = lang, label = note, languageCode = lang))
+                }
+            }
+        }
+
+        val resolutions = if (heights.isNotEmpty()) {
+            heights.map { "${it}p" }
+        } else {
+            MediaInfo.DEFAULT_RESOLUTIONS
+        }
+
+        val subtitles = mutableListOf<SubtitleOption>()
+        val seenSubs = mutableSetOf<String>()
+        val subsJson = json.optJSONObject("subtitles")
+        subsJson?.keys()?.forEach { langCode ->
+            if (subtitles.size < 10 && seenSubs.add(langCode)) {
+                subtitles.add(SubtitleOption(langCode, langCode.uppercase(Locale.ROOT), false))
+            }
+        }
+        val autoSubsJson = json.optJSONObject("automatic_captions")
+        val priorityLangs = listOf("es", "en", "pt", "fr", "de", "it")
+        autoSubsJson?.keys()?.forEach { langCode ->
+            if (langCode in priorityLangs && seenSubs.add(langCode)) {
+                subtitles.add(SubtitleOption(langCode, "${langCode.uppercase(Locale.ROOT)} (auto)", true))
+            }
+        }
+        if (subtitles.isEmpty()) subtitles.addAll(MediaInfo.DEFAULT_SUBTITLES)
+
+        return MediaInfo(
+            url = url,
+            title = json.optString("title").ifBlank { "Video de YouTube" },
+            channel = json.optString("uploader").ifBlank {
+                json.optString("channel").ifBlank { "YouTube" }
+            },
+            thumbnailUrl = json.optString("thumbnail").ifBlank {
+                YouTubeUrlParser.thumbnailUrlForVideo(url)
+            },
+            durationLabel = formatDuration(json.optLong("duration", 0L), isLive),
+            kind = if (isLive) MediaKind.LIVE else MediaKind.VIDEO,
+            availability = availability,
+            isPreviewOnly = false,
+            availableResolutions = resolutions,
+            availableBitrates = MediaInfo.DEFAULT_BITRATES,
+            audioTracks = audioTracks.take(8),
+            subtitles = subtitles,
+            membersOnlyReason = if (availability == Availability.MEMBERS_ONLY) {
+                "YouTube exige una cuenta con membresía activa para acceder a este video."
+            } else {
+                null
+            }
+        )
     }
 
     private fun fetchOEmbedPreview(youtubeUrl: String): OEmbedResponse? {
@@ -209,213 +329,240 @@ class MediaRepository(
             return@withContext
         }
 
-        val backendUrl = settings.backendBaseUrl.trim().trimEnd('/')
-        if (backendUrl.isBlank()) {
-            taskDao.updateState(
-                id = taskId,
-                status = DownloadStatus.FAILED.name,
-                progress = 0,
-                errorMessage = "Configura la URL de tu servidor backend en Ajustes para procesar y descargar archivos reales."
-            )
+        taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 2, null)
+
+        val ready = ensureEngineReady()
+        if (!ready) {
+            val err = (_engineStatus.value as? EngineStatus.Error)?.message
+                ?: "No se pudo inicializar el motor integrado."
+            taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, err)
             return@withContext
         }
 
-        taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 5, null)
+        val processId = "pulso_task_$taskId"
+        taskDao.updateRemoteJobId(taskId, processId)
+
+        val workDir = File(context.cacheDir, "downloads/$taskId").apply {
+            if (exists()) deleteRecursively()
+            mkdirs()
+        }
 
         val isAudio = task.parsedFormat == DownloadFormat.AUDIO_MP3
-        val bitrate = if (isAudio) task.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: settings.defaultAudioBitrateKbps else null
-        val resolution = if (!isAudio) task.qualityLabel else null
+        val bitrate = if (isAudio) {
+            task.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: settings.defaultAudioBitrateKbps
+        } else {
+            settings.defaultAudioBitrateKbps
+        }
+        val height = if (!isAudio) {
+            task.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 720
+        } else {
+            720
+        }
 
-        val createRes = runCatching {
-            val payload = jobReqAdapter.toJson(
-                BackendCreateJobRequest(
-                    url = task.sourceUrl,
-                    format = task.format,
-                    resolution = resolution,
-                    audioBitrateKbps = bitrate,
-                    includeSubtitles = !task.subtitleLanguage.isNullOrBlank(),
-                    subtitleLanguage = task.subtitleLanguage,
-                    embedSubtitles = task.embedSubtitles,
-                    audioTrackId = task.audioTrackLabel,
-                    liveCaptureMode = task.liveModeLabel
-                )
-            )
-            val req = Request.Builder()
-                .url("$backendUrl/api/jobs")
-                .post(payload.toRequestBody(jsonMediaType))
-                .build()
-            okHttpClient.newCall(req).execute().use { res ->
-                if (res.code == 403) {
-                    taskDao.updateState(
-                        taskId,
-                        DownloadStatus.MEMBERS_ONLY.name,
-                        0,
-                        "YouTube requiere una membresía activa para descargar este contenido."
-                    )
-                    return@withContext
+        val request = YoutubeDLRequest(task.sourceUrl).apply {
+            addOption("-o", "${workDir.absolutePath}/%(title).100s.%(ext)s")
+            addOption("--no-playlist")
+            addOption("--no-warnings")
+            addOption("--no-mtime")
+            addOption("--extractor-args", "youtube:player_client=android_vr,ios,mweb,web")
+
+            if (task.liveModeLabel == "DVR") {
+                addOption("--live-from-start")
+            }
+
+            if (isAudio) {
+                addOption("-f", "bestaudio/best")
+                addOption("-x")
+                addOption("--audio-format", "mp3")
+                addOption("--audio-quality", "${bitrate}K")
+            } else {
+                val trackLang = task.audioTrackLabel.takeIf {
+                    it.isNotBlank() && !it.equals("Audio original", ignoreCase = true)
                 }
-                if (!res.isSuccessful) {
-                    throw IllegalStateException("Error del servidor (HTTP ${res.code})")
+                val formatExpr = if (trackLang != null) {
+                    "bestvideo[height<=$height]+bestaudio[language=$trackLang]/bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
+                } else {
+                    "bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
                 }
-                jobResAdapter.fromJson(res.body?.string().orEmpty())
-                    ?: throw IllegalStateException("Respuesta de trabajo inválida")
+                addOption("-f", formatExpr)
+                addOption("--merge-output-format", "mp4")
+
+                if (!task.subtitleLanguage.isNullOrBlank()) {
+                    addOption("--write-subs")
+                    addOption("--write-auto-subs")
+                    addOption("--sub-langs", task.subtitleLanguage)
+                    if (task.embedSubtitles) {
+                        addOption("--embed-subs")
+                    }
+                }
             }
         }
 
-        val initialJob = createRes.getOrElse { err ->
-            taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, err.localizedMessage ?: "Error al crear trabajo")
-            return@withContext
-        }
+        var lastSavedProgress = -1
+        try {
+            taskDao.updateState(taskId, DownloadStatus.DOWNLOADING.name, 5, null)
 
-        taskDao.updateRemoteJobId(taskId, initialJob.id)
+            YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
+                val pct = progress.toInt().coerceIn(0, 99)
+                val isConverting = line.contains("[ExtractAudio]", ignoreCase = true) ||
+                    line.contains("[Merger]", ignoreCase = true) ||
+                    line.contains("[EmbedSubtitle]", ignoreCase = true) ||
+                    line.contains("[ffmpeg]", ignoreCase = true)
+                val nextStatus = if (isConverting) DownloadStatus.CONVERTING.name else DownloadStatus.DOWNLOADING.name
+                if (isConverting || pct >= lastSavedProgress + 2) {
+                    lastSavedProgress = pct
+                    repoScope.launch {
+                        val current = taskDao.getById(taskId)
+                        if (current != null && current.parsedStatus != DownloadStatus.CANCELLED) {
+                            taskDao.updateState(taskId, nextStatus, if (isConverting) maxOf(pct, 92) else pct, null)
+                        }
+                    }
+                }
+            }
 
-        // Poll job status until complete, failed, or cancelled
-        var currentJob = initialJob
-        var attempts = 0
-        while (attempts < 180) {
             val latestLocal = taskDao.getById(taskId)
-            if (latestLocal == null || latestLocal.parsedStatus == DownloadStatus.CANCELLED) return@withContext
-
-            when (currentJob.status.uppercase()) {
-                "MEMBERS_ONLY" -> {
-                    taskDao.updateState(
-                        taskId,
-                        DownloadStatus.MEMBERS_ONLY.name,
-                        0,
-                        currentJob.error ?: "Contenido exclusivo para miembros."
-                    )
-                    return@withContext
-                }
-                "FAILED", "ERROR" -> {
-                    taskDao.updateState(
-                        taskId,
-                        DownloadStatus.FAILED.name,
-                        currentJob.progress,
-                        currentJob.error ?: "El servidor no pudo completar la descarga."
-                    )
-                    return@withContext
-                }
-                "COMPLETED", "READY" -> {
-                    val downloadPath = currentJob.downloadPath ?: "/api/files/${currentJob.id}"
-                    val fileUrl = if (downloadPath.startsWith("http")) downloadPath else "$backendUrl${if (downloadPath.startsWith("/")) "" else "/"}$downloadPath"
-                    val fallbackExt = if (isAudio) "mp3" else "mp4"
-                    val safeName = sanitizeFileName(currentJob.fileName ?: "${task.title}.$fallbackExt")
-                    val mime = currentJob.mimeType ?: if (isAudio) "audio/mpeg" else "video/mp4"
-                    downloadResultToMediaStore(taskId, fileUrl, safeName, mime)
-                    return@withContext
-                }
-                "CONVERTING" -> {
-                    taskDao.updateState(taskId, DownloadStatus.CONVERTING.name, currentJob.progress.coerceIn(0, 99), null)
-                }
-                else -> {
-                    taskDao.updateState(taskId, DownloadStatus.DOWNLOADING.name, currentJob.progress.coerceIn(5, 95), null)
-                }
-            }
-
-            delay(1500)
-            attempts++
-            currentJob = runCatching {
-                val pollReq = Request.Builder()
-                    .url("$backendUrl/api/jobs/${initialJob.id}")
-                    .get()
-                    .build()
-                okHttpClient.newCall(pollReq).execute().use { res ->
-                    if (!res.isSuccessful) throw IllegalStateException("HTTP ${res.code}")
-                    jobResAdapter.fromJson(res.body?.string().orEmpty()) ?: currentJob
-                }
-            }.getOrElse {
-                taskDao.updateState(taskId, DownloadStatus.FAILED.name, currentJob.progress, "Se perdió la conexión con el servidor")
+            if (latestLocal == null || latestLocal.parsedStatus == DownloadStatus.CANCELLED) {
+                workDir.deleteRecursively()
                 return@withContext
             }
-        }
 
-        taskDao.updateState(taskId, DownloadStatus.FAILED.name, currentJob.progress, "Tiempo de espera agotado")
+            val producedFiles = workDir.listFiles()?.filter { it.isFile }.orEmpty()
+            if (producedFiles.isEmpty()) {
+                taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, "No se generó ningún archivo.")
+                workDir.deleteRecursively()
+                return@withContext
+            }
+
+            val targetExt = if (isAudio) "mp3" else "mp4"
+            val outputFile = producedFiles.firstOrNull { it.extension.equals(targetExt, ignoreCase = true) }
+                ?: producedFiles.maxByOrNull { it.length() }
+                ?: producedFiles.first()
+
+            val mime = MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(outputFile.extension.lowercase(Locale.ROOT))
+                ?: if (isAudio) "audio/mpeg" else "video/mp4"
+
+            val safeName = sanitizeFileName(outputFile.name)
+            saveFileToMediaStore(taskId, outputFile, safeName, mime)
+            workDir.deleteRecursively()
+        } catch (err: Throwable) {
+            workDir.deleteRecursively()
+            val latestLocal = taskDao.getById(taskId)
+            if (latestLocal == null || latestLocal.parsedStatus == DownloadStatus.CANCELLED) {
+                return@withContext
+            }
+            val msg = err.localizedMessage ?: err.message ?: "Error al procesar la descarga."
+            when {
+                isStrictMembersOnlyError(msg) -> taskDao.updateState(
+                    taskId,
+                    DownloadStatus.MEMBERS_ONLY.name,
+                    0,
+                    "YouTube requiere una membresía activa para descargar este contenido."
+                )
+                isPrivateOrUnavailableError(msg) -> taskDao.updateState(
+                    taskId,
+                    DownloadStatus.FAILED.name,
+                    0,
+                    "Este video es privado o no está disponible."
+                )
+                else -> taskDao.updateState(
+                    taskId,
+                    DownloadStatus.FAILED.name,
+                    0,
+                    msg.take(220)
+                )
+            }
+        }
     }
 
-    private suspend fun downloadResultToMediaStore(
+    private suspend fun saveFileToMediaStore(
         taskId: Long,
-        fileUrl: String,
+        sourceFile: File,
         fileName: String,
         mimeType: String
     ) {
-        runCatching {
-            val req = Request.Builder().url(fileUrl).get().build()
-            okHttpClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) throw IllegalStateException("Error al descargar archivo (HTTP ${res.code})")
-                val body = res.body ?: throw IllegalStateException("Archivo vacío")
-                val total = body.contentLength()
+        val savedUri: Uri
+        val fileSize = sourceFile.length()
 
-                val savedUri: Uri
-                var copiedBytes = 0L
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val resolver = context.contentResolver
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PulsoMedia")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
-                    }
-                    savedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IllegalStateException("No se pudo crear archivo en Descargas")
-                    resolver.openOutputStream(savedUri)?.use { out ->
-                        body.byteStream().use { input ->
-                            val buffer = ByteArray(8192)
-                            var read: Int
-                            while (input.read(buffer).also { read = it } != -1) {
-                                out.write(buffer, 0, read)
-                                copiedBytes += read
-                                if (total > 0) {
-                                    val pct = ((copiedBytes * 100) / total).toInt().coerceIn(0, 99)
-                                    taskDao.updateState(taskId, DownloadStatus.DOWNLOADING.name, pct, null)
-                                }
-                            }
-                        }
-                    } ?: throw IllegalStateException("No se pudo escribir archivo")
-                    values.clear()
-                    values.put(MediaStore.Downloads.IS_PENDING, 0)
-                    resolver.update(savedUri, values, null, null)
-                } else {
-                    val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "PulsoMedia")
-                    if (!dir.exists()) dir.mkdirs()
-                    val dest = File(dir, fileName)
-                    FileOutputStream(dest).use { out ->
-                        body.byteStream().use { input ->
-                            val buffer = ByteArray(8192)
-                            var read: Int
-                            while (input.read(buffer).also { read = it } != -1) {
-                                out.write(buffer, 0, read)
-                                copiedBytes += read
-                            }
-                        }
-                    }
-                    savedUri = Uri.fromFile(dest)
-                }
-
-                taskDao.markCompleted(
-                    id = taskId,
-                    status = DownloadStatus.COMPLETED.name,
-                    localUri = savedUri.toString(),
-                    mimeType = mimeType,
-                    fileName = fileName,
-                    sizeBytes = copiedBytes
-                )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PulsoMedia")
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
-        }.onFailure { err ->
-            taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, err.localizedMessage ?: "Error guardando archivo")
+            savedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("No se pudo crear el archivo en Descargas/PulsoMedia")
+            resolver.openOutputStream(savedUri)?.use { out ->
+                FileInputStream(sourceFile).use { input -> input.copyTo(out) }
+            } ?: throw IllegalStateException("No se pudo escribir el archivo en Descargas")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(savedUri, values, null, null)
+        } else {
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "PulsoMedia"
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val dest = File(dir, fileName)
+            FileOutputStream(dest).use { out ->
+                FileInputStream(sourceFile).use { input -> input.copyTo(out) }
+            }
+            savedUri = Uri.fromFile(dest)
         }
+
+        taskDao.markCompleted(
+            id = taskId,
+            status = DownloadStatus.COMPLETED.name,
+            localUri = savedUri.toString(),
+            mimeType = mimeType,
+            fileName = fileName,
+            sizeBytes = fileSize
+        )
     }
 
     suspend fun cancelTask(taskId: Long) {
+        val task = taskDao.getById(taskId)
+        val processId = task?.remoteJobId ?: "pulso_task_$taskId"
+        runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
         taskDao.updateState(taskId, DownloadStatus.CANCELLED.name, 0, null)
     }
 
     suspend fun deleteTask(taskId: Long) {
+        val task = taskDao.getById(taskId)
+        val processId = task?.remoteJobId ?: "pulso_task_$taskId"
+        runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
         taskDao.deleteById(taskId)
     }
 
     suspend fun resetForRetry(taskId: Long) {
         taskDao.updateState(taskId, DownloadStatus.QUEUED.name, 0, null)
+    }
+
+    private fun isStrictMembersOnlyError(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("members-only") ||
+            lowered.contains("members only") ||
+            lowered.contains("join this channel") ||
+            lowered.contains("channel's members") ||
+            lowered.contains("available to members")
+    }
+
+    private fun isPrivateOrUnavailableError(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("private video") || lowered.contains("video unavailable")
+    }
+
+    private fun formatDuration(seconds: Long, isLive: Boolean): String {
+        if (isLive) return "EN VIVO"
+        if (seconds <= 0L) return "--:--"
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        else String.format(Locale.US, "%d:%02d", m, s)
     }
 
     private fun sanitizeFileName(raw: String): String {

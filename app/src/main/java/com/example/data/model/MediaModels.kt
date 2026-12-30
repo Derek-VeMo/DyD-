@@ -64,7 +64,7 @@ data class MediaInfo(
     val durationLabel: String,
     val kind: MediaKind,
     val availability: Availability,
-    val isPreviewOnly: Boolean,
+    val isPreviewOnly: Boolean = false,
     val availableResolutions: List<String> = DEFAULT_RESOLUTIONS,
     val availableBitrates: List<Int> = DEFAULT_BITRATES,
     val audioTracks: List<AudioTrackOption> = DEFAULT_AUDIO_TRACKS,
@@ -106,16 +106,14 @@ data class AppSettings(
     val defaultSubtitleLanguage: String = "es",
     val preferredAudioLanguage: String = "orig",
     val wifiOnly: Boolean = true,
-    val backendBaseUrl: String = "",
     val githubRepo: String = "",
     val githubToken: String = ""
 )
 
-sealed class ServerConnectionState {
-    data object NotConfigured : ServerConnectionState()
-    data object Checking : ServerConnectionState()
-    data class Connected(val version: String) : ServerConnectionState()
-    data class Error(val message: String) : ServerConnectionState()
+sealed class EngineStatus {
+    data object Initializing : EngineStatus()
+    data class Ready(val ytDlpVersion: String) : EngineStatus()
+    data class Error(val message: String) : EngineStatus()
 }
 
 data class UpdateInfo(

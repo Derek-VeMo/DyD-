@@ -145,7 +145,7 @@ private fun PulsoRoot(viewModel: MainViewModel) {
     val activeMediaInfo by viewModel.activeMediaInfo.collectAsStateWithLifecycle()
     val downloadConfig by viewModel.downloadConfig.collectAsStateWithLifecycle()
     val showQuickMp3 by viewModel.showQuickMp3Dialog.collectAsStateWithLifecycle()
-    val serverState by viewModel.serverState.collectAsStateWithLifecycle()
+    val engineStatus by viewModel.engineStatus.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
@@ -305,7 +305,7 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                                 urlInput = urlInput,
                                 isAnalyzing = isAnalyzing,
                                 settings = settings,
-                                serverState = serverState,
+                                engineStatus = engineStatus,
                                 recentTasks = tasks,
                                 onUrlChange = viewModel::updateUrlInput,
                                 onAnalyzeClick = viewModel::analyzeCurrentUrl,
@@ -334,9 +334,9 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                             )
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
-                                serverState = serverState,
+                                engineStatus = engineStatus,
                                 onUpdateSettings = viewModel::updateSettings,
-                                onSaveAndTestBackend = viewModel::saveAndTestBackend,
+                                onReinitEngine = viewModel::reinitEngine,
                                 onCheckUpdates = viewModel::checkForUpdates
                             )
                         }

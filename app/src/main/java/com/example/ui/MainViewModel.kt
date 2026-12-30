@@ -10,10 +10,10 @@ import com.example.data.model.Availability
 import com.example.data.model.DownloadConfig
 import com.example.data.model.DownloadFormat
 import com.example.data.model.DownloadStatus
+import com.example.data.model.EngineStatus
 import com.example.data.model.LiveCaptureMode
 import com.example.data.model.MediaInfo
 import com.example.data.model.MediaKind
-import com.example.data.model.ServerConnectionState
 import com.example.data.model.UpdateInfo
 import com.example.data.model.UpdateState
 import com.example.data.remote.MediaRepository
@@ -50,6 +50,8 @@ class MainViewModel(
     val settings: StateFlow<AppSettings> = settingsDataStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
 
+    val engineStatus: StateFlow<EngineStatus> = repository.engineStatus
+
     private val _selectedTab = MutableStateFlow(AppTab.HOME)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
 
@@ -68,23 +70,11 @@ class MainViewModel(
     private val _showQuickMp3Dialog = MutableStateFlow(false)
     val showQuickMp3Dialog: StateFlow<Boolean> = _showQuickMp3Dialog.asStateFlow()
 
-    private val _serverState = MutableStateFlow<ServerConnectionState>(ServerConnectionState.NotConfigured)
-    val serverState: StateFlow<ServerConnectionState> = _serverState.asStateFlow()
-
     private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val events: SharedFlow<String> = _events.asSharedFlow()
-
-    init {
-        viewModelScope.launch {
-            val initial = settingsDataStore.settingsFlow.first()
-            if (initial.backendBaseUrl.isNotBlank()) {
-                _serverState.value = repository.testBackendConnection(initial.backendBaseUrl)
-            }
-        }
-    }
 
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
@@ -100,6 +90,12 @@ class MainViewModel(
 
     fun dismissQuickMp3Dialog() {
         _showQuickMp3Dialog.value = false
+    }
+
+    fun reinitEngine() {
+        viewModelScope.launch {
+            repository.ensureEngineReady()
+        }
     }
 
     fun handleSharedText(rawText: String?) {
@@ -196,7 +192,7 @@ class MainViewModel(
             )
             val id = repository.enqueueTask(task)
             _selectedTab.value = AppTab.QUEUE
-            emitMessage("Extracción MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) enviada a la cola.")
+            emitMessage("Extrayendo MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) en tu teléfono.")
             launch { repository.processDownloadJob(id, currentSettings) }
         }
     }
@@ -219,7 +215,8 @@ class MainViewModel(
 
         viewModelScope.launch {
             val currentSettings = settingsDataStore.settingsFlow.first()
-            val trackLabel = info.audioTracks.firstOrNull { it.id == config.audioTrackId }?.label ?: "Audio original"
+            val trackLabel = info.audioTracks.firstOrNull { it.id == config.audioTrackId }?.languageCode
+                ?.takeUnless { it == "orig" } ?: "Audio original"
             val qualityLabel = if (config.format == DownloadFormat.AUDIO_MP3) {
                 "${config.audioBitrateKbps} kbps"
             } else {
@@ -286,22 +283,14 @@ class MainViewModel(
                 val id = repository.enqueueTask(task)
                 _activeMediaInfo.value = null
                 _selectedTab.value = AppTab.QUEUE
-                emitMessage(
-                    if (currentSettings.backendBaseUrl.isBlank()) {
-                        "Añadido a cola. Configura tu servidor backend en Ajustes para descargar el archivo."
-                    } else {
-                        "Descarga enviada a la cola."
-                    }
-                )
+                emitMessage("Descarga iniciada en tu teléfono.")
                 launch { repository.processDownloadJob(id, currentSettings) }
             }
         }
     }
 
     fun cancelTask(taskId: Long) {
-        viewModelScope.launch {
-            repository.cancelTask(taskId)
-        }
+        viewModelScope.launch { repository.cancelTask(taskId) }
     }
 
     fun retryTask(taskId: Long) {
@@ -313,28 +302,11 @@ class MainViewModel(
     }
 
     fun deleteTask(taskId: Long) {
-        viewModelScope.launch {
-            repository.deleteTask(taskId)
-        }
+        viewModelScope.launch { repository.deleteTask(taskId) }
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        viewModelScope.launch {
-            settingsDataStore.updateSettings(transform)
-        }
-    }
-
-    fun saveAndTestBackend(url: String) {
-        viewModelScope.launch {
-            val clean = url.trim().trimEnd('/')
-            settingsDataStore.updateSettings { it.copy(backendBaseUrl = clean) }
-            if (clean.isBlank()) {
-                _serverState.value = ServerConnectionState.NotConfigured
-                return@launch
-            }
-            _serverState.value = ServerConnectionState.Checking
-            _serverState.value = repository.testBackendConnection(clean)
-        }
+        viewModelScope.launch { settingsDataStore.updateSettings(transform) }
     }
 
     fun checkForUpdates() {
@@ -355,9 +327,7 @@ class MainViewModel(
             val resultState = appUpdater.downloadAndVerifyApk(
                 info = info,
                 token = currentSettings.githubToken,
-                onProgress = { pct ->
-                    _updateState.value = UpdateState.Downloading(pct, info)
-                }
+                onProgress = { pct -> _updateState.value = UpdateState.Downloading(pct, info) }
             )
             _updateState.value = resultState
             if (resultState is UpdateState.ReadyToInstall) {
@@ -370,12 +340,6 @@ class MainViewModel(
         appUpdater.launchInstaller(apkPath).onFailure { err ->
             _updateState.value = UpdateState.Error(err.localizedMessage ?: "No se pudo abrir el instalador.")
         }
-    }
-
-    fun openInstallPermissionSettings() {
-        runCatching {
-            appUpdater.createInstallPermissionIntent()
-        }.getOrNull()
     }
 
     fun getInstallPermissionIntent() = appUpdater.createInstallPermissionIntent()

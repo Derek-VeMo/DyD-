@@ -58,7 +58,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.model.AppSettings
-import com.example.data.model.ServerConnectionState
+import com.example.data.model.EngineStatus
 import com.example.ui.components.EmptyMediaState
 import com.example.ui.components.MediaTaskCard
 import com.example.ui.theme.CrimsonContainer
@@ -67,6 +67,7 @@ import com.example.ui.theme.CrimsonOnContainer
 import com.example.ui.theme.ElevatedSlate
 import com.example.ui.theme.HairlineBorder
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 
@@ -75,7 +76,7 @@ fun HomeScreen(
     urlInput: String,
     isAnalyzing: Boolean,
     settings: AppSettings,
-    serverState: ServerConnectionState,
+    engineStatus: EngineStatus,
     recentTasks: List<DownloadTaskEntity>,
     onUrlChange: (String) -> Unit,
     onAnalyzeClick: () -> Unit,
@@ -102,7 +103,7 @@ fun HomeScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Brand Header + Server Status Pill
+        // Brand Header + Local Engine Status Pill
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -126,7 +127,11 @@ fun HomeScreen(
                     )
                 }
 
-                val isConnected = serverState is ServerConnectionState.Connected
+                val (dotColor, statusText) = when (engineStatus) {
+                    is EngineStatus.Ready -> StatusSuccess to "Motor listo"
+                    EngineStatus.Initializing -> StatusWarning to "Iniciando…"
+                    is EngineStatus.Error -> StatusError to "Revisar motor"
+                }
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     shape = RoundedCornerShape(20.dp),
@@ -134,7 +139,7 @@ fun HomeScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .clickable { onOpenSettings() }
-                        .testTag("server_status_pill")
+                        .testTag("engine_status_pill")
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -145,14 +150,10 @@ fun HomeScreen(
                             modifier = Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(if (isConnected) StatusSuccess else StatusWarning)
+                                .background(dotColor)
                         )
                         Text(
-                            text = if (isConnected) {
-                                stringResource(R.string.server_status_online)
-                            } else {
-                                "oEmbed"
-                            },
+                            text = statusText,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -391,13 +392,12 @@ fun HomeScreen(
             }
         }
 
-        // Server setup callout if not yet configured
-        if (serverState is ServerConnectionState.NotConfigured || serverState is ServerConnectionState.Error) {
+        if (engineStatus is EngineStatus.Error) {
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.35f)),
+                    border = BorderStroke(1.dp, StatusError),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(MaterialTheme.shapes.medium)
@@ -411,17 +411,17 @@ fun HomeScreen(
                         Icon(
                             imageVector = Icons.Rounded.Settings,
                             contentDescription = null,
-                            tint = StatusWarning,
+                            tint = StatusError,
                             modifier = Modifier.size(22.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = stringResource(R.string.server_status_offline),
+                                text = "Motor local pendiente",
                                 style = MaterialTheme.typography.titleSmall,
-                                color = StatusWarning
+                                color = StatusError
                             )
                             Text(
-                                text = stringResource(R.string.server_status_hint),
+                                text = engineStatus.message,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

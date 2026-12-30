@@ -24,7 +24,6 @@ class SettingsDataStore(private val context: Context) {
         val DEFAULT_SUB_LANG = stringPreferencesKey("default_sub_lang")
         val PREFERRED_AUDIO_LANG = stringPreferencesKey("preferred_audio_lang")
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
-        val BACKEND_BASE_URL = stringPreferencesKey("backend_base_url")
         val GITHUB_REPO = stringPreferencesKey("github_repo")
         val GITHUB_TOKEN = stringPreferencesKey("github_token")
     }
@@ -37,7 +36,6 @@ class SettingsDataStore(private val context: Context) {
             defaultSubtitleLanguage = prefs[Keys.DEFAULT_SUB_LANG] ?: "es",
             preferredAudioLanguage = prefs[Keys.PREFERRED_AUDIO_LANG] ?: "orig",
             wifiOnly = prefs[Keys.WIFI_ONLY] ?: true,
-            backendBaseUrl = prefs[Keys.BACKEND_BASE_URL] ?: "",
             githubRepo = prefs[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
             githubToken = prefs[Keys.GITHUB_TOKEN] ?: ""
         )
@@ -52,7 +50,6 @@ class SettingsDataStore(private val context: Context) {
                 defaultSubtitleLanguage = prefs[Keys.DEFAULT_SUB_LANG] ?: "es",
                 preferredAudioLanguage = prefs[Keys.PREFERRED_AUDIO_LANG] ?: "orig",
                 wifiOnly = prefs[Keys.WIFI_ONLY] ?: true,
-                backendBaseUrl = prefs[Keys.BACKEND_BASE_URL] ?: "",
                 githubRepo = prefs[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
                 githubToken = prefs[Keys.GITHUB_TOKEN] ?: ""
             )
@@ -63,7 +60,6 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.DEFAULT_SUB_LANG] = updated.defaultSubtitleLanguage
             prefs[Keys.PREFERRED_AUDIO_LANG] = updated.preferredAudioLanguage
             prefs[Keys.WIFI_ONLY] = updated.wifiOnly
-            prefs[Keys.BACKEND_BASE_URL] = updated.backendBaseUrl.trim().trimEnd('/')
             prefs[Keys.GITHUB_REPO] = updated.githubRepo.trim().trim('/')
             prefs[Keys.GITHUB_TOKEN] = updated.githubToken.trim()
         }

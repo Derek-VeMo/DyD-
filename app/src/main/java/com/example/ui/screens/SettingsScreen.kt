@@ -17,10 +17,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,8 +50,8 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.AppSettings
+import com.example.data.model.EngineStatus
 import com.example.data.model.MediaInfo
-import com.example.data.model.ServerConnectionState
 import com.example.ui.theme.CrimsonCore
 import com.example.ui.theme.ElevatedSlate
 import com.example.ui.theme.HairlineBorder
@@ -63,12 +62,11 @@ import com.example.ui.theme.StatusWarning
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
-    serverState: ServerConnectionState,
+    engineStatus: EngineStatus,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
-    onSaveAndTestBackend: (String) -> Unit,
+    onReinitEngine: () -> Unit,
     onCheckUpdates: () -> Unit
 ) {
-    var serverUrlDraft by remember(settings.backendBaseUrl) { mutableStateOf(settings.backendBaseUrl) }
     var githubRepoDraft by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var githubTokenDraft by remember(settings.githubToken) { mutableStateOf(settings.githubToken) }
 
@@ -85,6 +83,92 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
+        }
+
+        // Local Engine Card
+        item {
+            SettingsSectionCard(title = "Motor integrado (en tu teléfono)") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when (engineStatus) {
+                            is EngineStatus.Ready -> {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = StatusSuccess,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "yt-dlp ${engineStatus.ytDlpVersion} + FFmpeg listo",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = StatusSuccess
+                                )
+                            }
+                            EngineStatus.Initializing -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = CrimsonCore
+                                )
+                                Text(
+                                    text = "Inicializando motor local…",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = StatusWarning
+                                )
+                            }
+                            is EngineStatus.Error -> {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = StatusError,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "Error al inicializar",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = StatusError
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onReinitEngine,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("settings_reinit_engine_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Recargar")
+                    }
+                }
+
+                if (engineStatus is EngineStatus.Error) {
+                    Text(
+                        text = engineStatus.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StatusError
+                    )
+                }
+
+                Text(
+                    text = "Todas las descargas HD, conversiones a MP3, subtítulos, audio doblado y directos se ejecutan directamente en tu teléfono con tu propia red. No requiere servidores externos.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         // Defaults Card
@@ -192,127 +276,6 @@ fun SettingsScreen(
                             checkedTrackColor = CrimsonCore
                         )
                     )
-                }
-            }
-        }
-
-        // Backend Server Card
-        item {
-            SettingsSectionCard(title = stringResource(R.string.settings_section_server)) {
-                OutlinedTextField(
-                    value = serverUrlDraft,
-                    onValueChange = { serverUrlDraft = it },
-                    label = { Text(stringResource(R.string.settings_server_url)) },
-                    placeholder = { Text(stringResource(R.string.settings_server_url_hint)) },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("settings_server_url_input"),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = CrimsonCore,
-                        unfocusedBorderColor = HairlineBorder,
-                        focusedContainerColor = ElevatedSlate,
-                        unfocusedContainerColor = ElevatedSlate
-                    )
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = { onSaveAndTestBackend(serverUrlDraft) },
-                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonCore, contentColor = Color.White),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("settings_test_server_btn")
-                    ) {
-                        if (serverState is ServerConnectionState.Checking) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudDone,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                        }
-                        Text(stringResource(R.string.settings_server_test))
-                    }
-
-                    when (serverState) {
-                        is ServerConnectionState.Connected -> {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = StatusSuccess,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = serverState.version,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = StatusSuccess
-                                )
-                            }
-                        }
-                        is ServerConnectionState.Error -> {
-                            Icon(
-                                imageVector = Icons.Rounded.ErrorOutline,
-                                contentDescription = serverState.message,
-                                tint = StatusError,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        else -> Unit
-                    }
-                }
-
-                if (serverState is ServerConnectionState.Error) {
-                    Text(
-                        text = serverState.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StatusError
-                    )
-                }
-
-                Surface(
-                    color = ElevatedSlate,
-                    shape = MaterialTheme.shapes.small
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Speed,
-                            contentDescription = null,
-                            tint = CrimsonCore,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = stringResource(R.string.settings_perf_note),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = stringResource(R.string.settings_server_api_info),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
                 }
             }
         }
