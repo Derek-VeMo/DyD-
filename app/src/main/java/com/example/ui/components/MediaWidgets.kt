@@ -22,6 +22,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Videocam
@@ -89,6 +91,7 @@ fun StatusPill(
         DownloadStatus.FAILED -> Triple(R.string.status_failed, StatusErrorContainer, StatusError)
         DownloadStatus.MEMBERS_ONLY -> Triple(R.string.status_members_only, StatusWarningContainer, StatusWarning)
         DownloadStatus.CANCELLED -> Triple(R.string.status_cancelled, ElevatedSlate, MaterialTheme.colorScheme.onSurfaceVariant)
+        DownloadStatus.PAUSED -> Triple(R.string.status_paused, ElevatedSlate, MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Surface(
         color = bg,
@@ -130,6 +133,8 @@ fun MediaTaskCard(
     task: DownloadTaskEntity,
     isLibraryMode: Boolean,
     onCancel: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onRetry: () -> Unit,
     onDelete: () -> Unit,
     onOpen: () -> Unit,
@@ -142,6 +147,7 @@ fun MediaTaskCard(
         status == DownloadStatus.ANALYZING ||
         status == DownloadStatus.DOWNLOADING ||
         status == DownloadStatus.CONVERTING
+    val isPaused = status == DownloadStatus.PAUSED
 
     Surface(
         modifier = modifier
@@ -319,6 +325,14 @@ fun MediaTaskCard(
                     else -> Unit
                 }
             }
+            if (isPaused) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = stringResource(R.string.download_paused_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             if (!task.errorMessage.isNullOrBlank() &&
                 (status == DownloadStatus.FAILED || status == DownloadStatus.MEMBERS_ONLY)
@@ -365,6 +379,19 @@ fun MediaTaskCard(
                 }
                 if (isActive) {
                     IconButton(
+                        onClick = onPause,
+                        modifier = Modifier.testTag("pause_task_${task.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Pause,
+                            contentDescription = stringResource(R.string.action_pause),
+                            tint = CrimsonCore,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                if (isActive || isPaused) {
+                    IconButton(
                         onClick = onCancel,
                         modifier = Modifier.testTag("cancel_task_${task.id}")
                     ) {
@@ -374,6 +401,19 @@ fun MediaTaskCard(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(20.dp)
                         )
+                    }
+                    if (isPaused) {
+                        IconButton(
+                            onClick = onResume,
+                            modifier = Modifier.testTag("resume_task_${task.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = stringResource(R.string.action_resume),
+                                tint = CrimsonCore,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
                 if (status == DownloadStatus.FAILED || status == DownloadStatus.CANCELLED) {

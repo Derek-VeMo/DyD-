@@ -43,6 +43,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import androidx.core.content.FileProvider
+import com.example.DownloadForegroundService
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -56,6 +57,12 @@ class MediaRepository(
 ) {
     private companion object {
         const val TAG = "MediaRepository"
+        val ACTIVE_DOWNLOAD_STATUSES = setOf(
+            DownloadStatus.QUEUED,
+            DownloadStatus.ANALYZING,
+            DownloadStatus.DOWNLOADING,
+            DownloadStatus.CONVERTING
+        )
     }
 
     private sealed interface ProgressUpdate {
@@ -80,7 +87,6 @@ class MediaRepository(
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val progressUpdates = Channel<ProgressUpdate>(Channel.UNLIMITED)
     private val activeTaskIds = ConcurrentHashMap.newKeySet<Long>()
-    private val shutdownStarted = AtomicBoolean(false)
     private val downloadScheduler = FifoDownloadScheduler<Long, AppSettings>(
         scope = repoScope,
         initialConcurrency = 1,
@@ -376,11 +382,25 @@ class MediaRepository(
         downloadScheduler.setConcurrency(limit)
     }
 
+    fun startDownloadService(taskIds: List<Long>) {
+        DownloadForegroundService.start(context, taskIds)
+    }
+
+    suspend fun recoverableDownloadTaskIds(): List<Long> = taskDao.getActiveTaskIds()
+
     suspend fun processDownloadJob(taskId: Long, settings: AppSettings) {
-        if (shutdownStarted.compareAndSet(true, false)) {
-            downloadScheduler.resume()
+        while (true) {
+            val task = taskDao.getById(taskId) ?: return
+            if (task.parsedStatus !in ACTIVE_DOWNLOAD_STATUSES) return
+            if (downloadScheduler.enqueue(taskId, settings)) return
+
+            while (downloadScheduler.isScheduled(taskId)) {
+                val latest = taskDao.getById(taskId) ?: return
+                if (latest.parsedStatus !in ACTIVE_DOWNLOAD_STATUSES) return
+                delay(100)
+            }
+            delay(50)
         }
-        downloadScheduler.enqueue(taskId, settings)
     }
 
     private suspend fun flushProgressUpdates() {
@@ -405,7 +425,10 @@ class MediaRepository(
 
     private suspend fun processDownloadJobLocked(taskId: Long, settings: AppSettings) = withContext(Dispatchers.IO) {
         val task = taskDao.getById(taskId) ?: return@withContext
-        if (task.parsedStatus == DownloadStatus.MEMBERS_ONLY || task.parsedStatus == DownloadStatus.CANCELLED) {
+        if (task.parsedStatus == DownloadStatus.MEMBERS_ONLY ||
+            task.parsedStatus == DownloadStatus.CANCELLED ||
+            task.parsedStatus == DownloadStatus.PAUSED
+        ) {
             return@withContext
         }
 
@@ -422,10 +445,7 @@ class MediaRepository(
         val processId = "pulso_task_$taskId"
         taskDao.updateRemoteJobId(taskId, processId)
 
-        val workDir = File(context.cacheDir, "downloads/$taskId").apply {
-            if (exists()) deleteRecursively()
-            mkdirs()
-        }
+        val workDir = File(context.cacheDir, "downloads/$taskId").apply { mkdirs() }
 
         val isAudio = task.parsedFormat == DownloadFormat.AUDIO_MP3
         val bitrate = if (isAudio) {
@@ -463,20 +483,8 @@ class MediaRepository(
             DownloadStrategy(
                 extractorArgs = "youtube:player_client=ios,mweb",
                 useQuickJs = true,
-                allowUnconstrainedFormat = false,
-                forceMp4Merge = true
-            ),
-            DownloadStrategy(
-                extractorArgs = "youtube:player_client=tv,web_embedded",
-                useQuickJs = true,
                 allowUnconstrainedFormat = true,
                 forceMp4Merge = true
-            ),
-            DownloadStrategy(
-                extractorArgs = "youtube:player_client=android_vr,android",
-                useQuickJs = false,
-                allowUnconstrainedFormat = true,
-                forceMp4Merge = false
             )
         )
         val genericSiteStrategies = listOf(
@@ -509,8 +517,11 @@ class MediaRepository(
 
         for ((index, strategy) in strategies.withIndex()) {
             val latestBeforeAttempt = taskDao.getById(taskId)
-            if (latestBeforeAttempt == null || latestBeforeAttempt.parsedStatus == DownloadStatus.CANCELLED) {
-                workDir.deleteRecursively()
+            if (latestBeforeAttempt == null ||
+                latestBeforeAttempt.parsedStatus == DownloadStatus.CANCELLED ||
+                latestBeforeAttempt.parsedStatus == DownloadStatus.PAUSED
+            ) {
+                if (latestBeforeAttempt?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
                 return@withContext
             }
 
@@ -569,8 +580,11 @@ class MediaRepository(
 
                 flushProgressUpdates()
                 val latestAfter = taskDao.getById(taskId)
-                if (latestAfter == null || latestAfter.parsedStatus == DownloadStatus.CANCELLED) {
-                    workDir.deleteRecursively()
+                if (latestAfter == null ||
+                    latestAfter.parsedStatus == DownloadStatus.CANCELLED ||
+                    latestAfter.parsedStatus == DownloadStatus.PAUSED
+                ) {
+                    if (latestAfter?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
                     return@withContext
                 }
 
@@ -610,13 +624,15 @@ class MediaRepository(
                 return@withContext
             } catch (err: Throwable) {
                 if (err is CancellationException) {
-                    workDir.deleteRecursively()
                     throw err
                 }
                 flushProgressUpdates()
                 val latestOnErr = taskDao.getById(taskId)
-                if (latestOnErr == null || latestOnErr.parsedStatus == DownloadStatus.CANCELLED) {
-                    workDir.deleteRecursively()
+                if (latestOnErr == null ||
+                    latestOnErr.parsedStatus == DownloadStatus.CANCELLED ||
+                    latestOnErr.parsedStatus == DownloadStatus.PAUSED
+                ) {
+                    if (latestOnErr?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
                     return@withContext
                 }
 
@@ -808,17 +824,7 @@ class MediaRepository(
             val trackLang = task.audioTrackLabel.takeIf {
                 it.isNotBlank() && !it.equals("Audio original", ignoreCase = true)
             }
-            val formatExpr = when {
-                !strategy.forceMp4Merge && strategy.allowUnconstrainedFormat -> null
-                strategy.allowUnconstrainedFormat -> "bv*+ba/b/best/18"
-                trackLang != null ->
-                    "bv*[ext=mp4][vcodec^=avc1][height<=$height]+ba[ext=m4a][language^=$trackLang]/bv*[ext=mp4][height<=$height]+ba[ext=m4a][language^=$trackLang]/bv*[height<=$height]+ba[language^=$trackLang]/bv*[ext=mp4][vcodec^=avc1][height<=$height]+ba[ext=m4a]/bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b/best"
-                else ->
-                    "bv*[ext=mp4][vcodec^=avc1][height<=$height]+ba[ext=m4a]/bv*[ext=mp4][height<=$height]+ba[ext=m4a]/b[ext=mp4][height<=$height]/bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b/best"
-            }
-            if (formatExpr != null) {
-                addOption("-f", formatExpr)
-            }
+            addOption("-f", buildVideoFormatSelector(height, trackLang))
             if (strategy.forceMp4Merge) {
                 addOption("--merge-output-format", "mp4")
             }
@@ -914,6 +920,17 @@ class MediaRepository(
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
     }
 
+    suspend fun pauseTask(taskId: Long) {
+        downloadScheduler.cancelPending(taskId)
+        val task = taskDao.getById(taskId) ?: return
+        if (taskDao.updatePausedIfActive(taskId) > 0) {
+            val processId = task.remoteJobId ?: "pulso_task_$taskId"
+            runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+        }
+    }
+
+    suspend fun resumeTask(taskId: Long): Boolean = taskDao.resumePaused(taskId) > 0
+
     suspend fun deleteTask(taskId: Long) {
         downloadScheduler.cancelPending(taskId)
         val task = taskDao.getById(taskId)
@@ -921,23 +938,6 @@ class MediaRepository(
         taskDao.updateCancelledIfActive(taskId)
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
         taskDao.deleteById(taskId)
-    }
-
-    fun shutdownDownloads() {
-        if (!shutdownStarted.compareAndSet(false, true)) return
-        val stoppedTasks = downloadScheduler.requestStop()
-        downloadScheduler.scheduledTaskKeys().forEach { taskId ->
-            runCatching { YoutubeDL.getInstance().destroyProcessById("pulso_task_$taskId") }
-        }
-        repoScope.launch {
-            val taskIds = (stoppedTasks.await() + taskDao.getActiveTaskIds()).distinct()
-            taskIds.forEach { taskId ->
-                val task = taskDao.getById(taskId)
-                val processId = task?.remoteJobId ?: "pulso_task_$taskId"
-                taskDao.updateCancelledIfActive(taskId)
-                runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
-            }
-        }
     }
 
     suspend fun resetForRetry(taskId: Long): Boolean {

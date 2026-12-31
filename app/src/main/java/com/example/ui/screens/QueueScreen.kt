@@ -40,6 +40,8 @@ private enum class QueueFilter { ALL, ACTIVE, WAITING, ISSUES }
 fun QueueScreen(
     tasks: List<DownloadTaskEntity>,
     onCancelTask: (Long) -> Unit,
+    onPauseTask: (Long) -> Unit,
+    onResumeTask: (Long) -> Unit,
     onRetryTask: (Long) -> Unit,
     onDeleteTask: (Long) -> Unit,
     onOpenTask: (DownloadTaskEntity) -> Unit,
@@ -56,7 +58,9 @@ fun QueueScreen(
                     it.parsedStatus == DownloadStatus.DOWNLOADING ||
                     it.parsedStatus == DownloadStatus.CONVERTING
             }
-            QueueFilter.WAITING -> nonCompleted.filter { it.parsedStatus == DownloadStatus.QUEUED }
+            QueueFilter.WAITING -> nonCompleted.filter {
+                it.parsedStatus == DownloadStatus.QUEUED || it.parsedStatus == DownloadStatus.PAUSED
+            }
             QueueFilter.ISSUES -> nonCompleted.filter {
                 it.parsedStatus == DownloadStatus.FAILED ||
                     it.parsedStatus == DownloadStatus.MEMBERS_ONLY ||
@@ -125,6 +129,8 @@ fun QueueScreen(
                         task = task,
                         isLibraryMode = false,
                         onCancel = { onCancelTask(task.id) },
+                        onPause = { onPauseTask(task.id) },
+                        onResume = { onResumeTask(task.id) },
                         onRetry = { onRetryTask(task.id) },
                         onDelete = { onDeleteTask(task.id) },
                         onOpen = { onOpenTask(task) },

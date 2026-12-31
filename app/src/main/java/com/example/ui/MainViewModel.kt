@@ -231,7 +231,7 @@ class MainViewModel(
                 val id = repository.enqueueTask(task)
                 _selectedTab.value = AppTab.QUEUE
                 emitMessage("Extrayendo MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) en tu teléfono.")
-                launch { repository.processDownloadJob(id, currentSettings) }
+                repository.startDownloadService(listOf(id))
             } finally {
                 isQuickExtracting = false
             }
@@ -307,9 +307,7 @@ class MainViewModel(
                     _selectedTab.value = AppTab.QUEUE
                     val skipNote = if (skippedMembers > 0) " ($skippedMembers solo miembros omitidos)" else ""
                     emitMessage("${ids.size} elementos encolados$skipNote.")
-                    ids.forEach { taskId ->
-                        launch { repository.processDownloadJob(taskId, currentSettings) }
-                    }
+                    repository.startDownloadService(ids)
                 } else {
                     DownloadTaskEntity(
                         sourceUrl = info.url,
@@ -329,7 +327,7 @@ class MainViewModel(
                         _activeMediaInfo.value = null
                         _selectedTab.value = AppTab.QUEUE
                         emitMessage("Descarga iniciada en tu teléfono.")
-                        launch { repository.processDownloadJob(id, currentSettings) }
+                        repository.startDownloadService(listOf(id))
                     }
                 }
             } finally {
@@ -338,25 +336,26 @@ class MainViewModel(
         }
     }
 
-    fun shutdownDownloads() {
-        repository.shutdownDownloads()
-    }
-
-    override fun onCleared() {
-        repository.shutdownDownloads()
-        super.onCleared()
-    }
-
     fun cancelTask(taskId: Long) {
         viewModelScope.launch { repository.cancelTask(taskId) }
     }
 
+    fun pauseTask(taskId: Long) {
+        viewModelScope.launch { repository.pauseTask(taskId) }
+    }
+
+    fun resumeTask(taskId: Long) {
+        viewModelScope.launch {
+            if (repository.resumeTask(taskId)) {
+                repository.startDownloadService(listOf(taskId))
+            }
+        }
+    }
+
     fun retryTask(taskId: Long) {
         viewModelScope.launch {
-            val currentSettings = settingsDataStore.settingsFlow.first()
-            repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
             if (repository.resetForRetry(taskId)) {
-                repository.processDownloadJob(taskId, currentSettings)
+                repository.startDownloadService(listOf(taskId))
             }
         }
     }

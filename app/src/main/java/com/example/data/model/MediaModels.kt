@@ -30,7 +30,8 @@ enum class DownloadStatus {
     COMPLETED,
     FAILED,
     MEMBERS_ONLY,
-    CANCELLED
+    CANCELLED,
+    PAUSED
 }
 
 data class AudioTrackOption(

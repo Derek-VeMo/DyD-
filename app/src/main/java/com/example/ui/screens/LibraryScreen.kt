@@ -110,6 +110,8 @@ fun LibraryScreen(
                         task = task,
                         isLibraryMode = true,
                         onCancel = {},
+                        onPause = {},
+                        onResume = {},
                         onRetry = {},
                         onDelete = { onDeleteTask(task.id) },
                         onOpen = { onOpenTask(task) },

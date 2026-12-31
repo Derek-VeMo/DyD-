@@ -106,12 +106,28 @@ interface DownloadTaskDao {
     )
 
     @Query(
-        "UPDATE download_tasks SET status = 'CANCELLED', progress = 0, progressText = NULL, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+        "UPDATE download_tasks SET status = 'CANCELLED', progress = 0, progressText = NULL, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING', 'PAUSED')"
     )
     suspend fun updateCancelledIfActive(
         id: Long,
         updatedAt: Long = System.currentTimeMillis()
     )
+
+    @Query(
+        "UPDATE download_tasks SET status = 'PAUSED', progressText = 'Descarga pausada', updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+    )
+    suspend fun updatePausedIfActive(
+        id: Long,
+        updatedAt: Long = System.currentTimeMillis()
+    ): Int
+
+    @Query(
+        "UPDATE download_tasks SET status = 'QUEUED', progressText = 'Reanudando descarga…', errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status = 'PAUSED'"
+    )
+    suspend fun resumePaused(
+        id: Long,
+        updatedAt: Long = System.currentTimeMillis()
+    ): Int
 
     @Query(
         "UPDATE download_tasks SET status = 'QUEUED', progress = 0, progressText = NULL, errorMessage = NULL, localUri = NULL, mimeType = NULL, fileName = NULL, sizeBytes = 0, updatedAt = :updatedAt WHERE id = :id AND status IN ('CANCELLED', 'FAILED')"

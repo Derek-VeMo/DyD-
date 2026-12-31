@@ -126,13 +126,6 @@ class MainActivity : ComponentActivity() {
         viewModel.onAppResumed()
     }
 
-    override fun onDestroy() {
-        if (isFinishing) {
-            viewModel.shutdownDownloads()
-        }
-        super.onDestroy()
-    }
-
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -333,6 +326,8 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                                 onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
                                 onOpenQueue = { viewModel.selectTab(AppTab.QUEUE) },
                                 onCancelTask = viewModel::cancelTask,
+                                onPauseTask = viewModel::pauseTask,
+                                onResumeTask = viewModel::resumeTask,
                                 onRetryTask = viewModel::retryTask,
                                 onDeleteTask = viewModel::deleteTask,
                                 onOpenTask = openTask,
@@ -341,6 +336,8 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                             AppTab.QUEUE -> QueueScreen(
                                 tasks = tasks,
                                 onCancelTask = viewModel::cancelTask,
+                                onPauseTask = viewModel::pauseTask,
+                                onResumeTask = viewModel::resumeTask,
                                 onRetryTask = viewModel::retryTask,
                                 onDeleteTask = viewModel::deleteTask,
                                 onOpenTask = openTask,
