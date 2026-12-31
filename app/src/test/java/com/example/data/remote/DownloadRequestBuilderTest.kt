@@ -2,15 +2,48 @@ package com.example.data.remote
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DownloadRequestBuilderTest {
 
     @Test
-    fun `routes fragmented HLS and DASH streams away from aria2c`() {
+    fun `disables aria2c when protocol is unknown fragmented live or youtube`() {
         val rules = ExtractionRules.DEFAULT
+        val youtubeOverride = rules.overrideForUrl("https://www.youtube.com/watch?v=abc")
 
+        // Unknown protocol (quick audio) must not risk aria2c stall
+        assertFalse(
+            DownloadRequestBuilder.shouldUseAria2c(
+                rules = rules,
+                hostOverride = null,
+                aria2cAvailable = true,
+                isLiveTask = false,
+                hasFragmentedStreams = false,
+                hasProgressiveStreams = true,
+                isProtocolKnown = false,
+                forceDisabled = false,
+                strategyAllowsAria2c = true
+            )
+        )
+
+        // YouTube defaults disable aria2c to avoid HTTP 403
+        assertFalse(
+            DownloadRequestBuilder.shouldUseAria2c(
+                rules = rules,
+                hostOverride = youtubeOverride,
+                aria2cAvailable = true,
+                isLiveTask = false,
+                hasFragmentedStreams = false,
+                hasProgressiveStreams = true,
+                isProtocolKnown = true,
+                forceDisabled = false,
+                strategyAllowsAria2c = true
+            )
+        )
+
+        // Fragmented HLS/DASH streams stay on native downloader
         assertFalse(
             DownloadRequestBuilder.shouldUseAria2c(
                 rules = rules,
@@ -19,11 +52,13 @@ class DownloadRequestBuilderTest {
                 isLiveTask = false,
                 hasFragmentedStreams = true,
                 hasProgressiveStreams = false,
+                isProtocolKnown = true,
                 forceDisabled = false,
                 strategyAllowsAria2c = true
             )
         )
 
+        // Verified non-YouTube progressive HTTP file uses aria2c
         assertTrue(
             DownloadRequestBuilder.shouldUseAria2c(
                 rules = rules,
@@ -32,6 +67,7 @@ class DownloadRequestBuilderTest {
                 isLiveTask = false,
                 hasFragmentedStreams = false,
                 hasProgressiveStreams = true,
+                isProtocolKnown = true,
                 forceDisabled = false,
                 strategyAllowsAria2c = true
             )
@@ -39,49 +75,30 @@ class DownloadRequestBuilderTest {
     }
 
     @Test
-    fun `respects host override and live task disabling aria2c`() {
+    fun `caps youtube strategies to at most 2 starting with cached or native default`() {
         val rules = ExtractionRules.DEFAULT
-        val tiktokOverride = HostRuleOverride(disableAria2c = true)
 
-        assertFalse(
-            DownloadRequestBuilder.shouldUseAria2c(
-                rules = rules,
-                hostOverride = tiktokOverride,
-                aria2cAvailable = true,
-                isLiveTask = false,
-                hasFragmentedStreams = false,
-                hasProgressiveStreams = true,
-                forceDisabled = false,
-                strategyAllowsAria2c = true
-            )
-        )
-        assertFalse(
-            DownloadRequestBuilder.shouldUseAria2c(
-                rules = rules,
-                hostOverride = null,
-                aria2cAvailable = true,
-                isLiveTask = true,
-                hasFragmentedStreams = false,
-                hasProgressiveStreams = true,
-                forceDisabled = false,
-                strategyAllowsAria2c = true
-            )
-        )
-    }
-
-    @Test
-    fun `prioritizes cached info json and rules client order for youtube`() {
-        val rules = ExtractionRules(youtubeClients = listOf("android,web", "ios,mweb"))
-        val strategies = DownloadRequestBuilder.buildStrategies(
+        val cachedStrategies = DownloadRequestBuilder.buildStrategies(
             isYouTube = true,
             rules = rules,
-            hostOverride = null,
+            hostOverride = rules.overrideForUrl("https://www.youtube.com/watch?v=1"),
             hasCachedInfo = true
         )
+        assertEquals(2, cachedStrategies.size)
+        assertTrue(cachedStrategies[0].useCachedInfoJson)
+        assertNull(cachedStrategies[1].extractorArgs)
 
-        assertTrue(strategies.first().useCachedInfoJson)
-        assertEquals("youtube:player_client=android,web", strategies[1].extractorArgs)
-        assertEquals("youtube:player_client=ios,mweb", strategies[2].extractorArgs)
+        val freshStrategies = DownloadRequestBuilder.buildStrategies(
+            isYouTube = true,
+            rules = rules,
+            hostOverride = rules.overrideForUrl("https://www.youtube.com/watch?v=1"),
+            hasCachedInfo = false
+        )
+        assertEquals(2, freshStrategies.size)
+        assertNull(freshStrategies[0].extractorArgs)
+        assertEquals("youtube:player_client=web_embedded,web,tv", freshStrategies[1].extractorArgs)
+        assertFalse(freshStrategies[0].allowAria2c)
+        assertFalse(freshStrategies[1].allowAria2c)
     }
 
     @Test

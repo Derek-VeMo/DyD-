@@ -16,6 +16,11 @@
     <string name="url_input_placeholder">Pega un enlace de video, lista o directo…</string>
     <string name="url_paste_action">Pegar</string>
     <string name="url_analyze_action">Analizar enlace</string>
+    <string name="prefetch_loading">Preparando formatos…</string>
+    <string name="prefetch_ready_native_ms">Listo en %1$d ms · Rápido nativo</string>
+    <string name="prefetch_ready_native">Listo · Rápido nativo</string>
+    <string name="prefetch_ready_fallback">Listo · Respaldo yt-dlp</string>
+    <string name="prefetch_fallback_hint">Se usará respaldo yt-dlp al analizar este enlace</string>
     <string name="quick_mp3_fab">Audio rápido</string>
     <string name="quick_mp3_title">Extracción rápida de audio</string>
     <string name="quick_mp3_subtitle_m4a">M4A sin recodificar · se encola al instante</string>
@@ -68,7 +73,7 @@
     <string name="sheet_audio_m4a_chip">M4A (Rápido)</string>
     <string name="sheet_audio_mp3_chip">MP3</string>
     <string name="sheet_audio_m4a_hint">Copia la pista de audio sin recodificar: inicia y termina mucho más rápido.</string>
-    <string name="sheet_video_mux_hint">En 1080p o más, une video y audio en MP4 con FFmpeg sin recodificar cuando hay H.264/AAC.</string>
+    <string name="sheet_video_mux_hint">En 1080p+, descarga video y audio en paralelo por rangos HTTP y los une en MP4 con MediaMuxer sin recodificar (respaldo FFmpeg/yt-dlp si aplica).</string>
 
     <!-- Queue & Library -->
     <string name="queue_title">Cola de descargas</string>

@@ -37,6 +37,18 @@ class DownloadWorker(
         applicationContext.getSystemService(NotificationManager::class.java)
     }
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        createNotificationChannel()
+        val taskId = inputData.getLong(KEY_TASK_ID, 0L)
+        return createForegroundInfo(
+            notificationId = NOTIFICATION_BASE_ID + (taskId % 1000).toInt(),
+            title = "Iniciando descarga…",
+            progress = 0,
+            indeterminate = true,
+            contentText = "Conectando…"
+        )
+    }
+
     override suspend fun doWork(): Result {
         val taskId = inputData.getLong(KEY_TASK_ID, -1L)
         if (taskId <= 0L) return Result.failure()

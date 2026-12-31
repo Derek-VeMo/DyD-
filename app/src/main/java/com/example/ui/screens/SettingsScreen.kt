@@ -246,7 +246,7 @@ fun SettingsScreen(
                 }
 
                 Text(
-                    text = "Si un sitio devuelve error 403 o cambia su reproductor, actualiza las reglas JSON desde GitHub o el motor yt-dlp sin reinstalar la app.",
+                    text = "Motor híbrido activo: InnerTube nativo (ANDROID_VR → iOS → Android) + Range paralelo + MediaMuxer sin recodificar, con respaldo automático yt-dlp/FFmpeg. Las reglas JSON actualizan versiones de cliente, tamaño de chunk y lookahead sin reinstalar la app.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

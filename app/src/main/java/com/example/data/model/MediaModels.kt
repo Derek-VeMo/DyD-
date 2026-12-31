@@ -82,7 +82,9 @@ data class MediaInfo(
     val playlistEntries: List<PlaylistEntry> = emptyList(),
     val membersOnlyReason: String? = null,
     val hasFragmentedStreams: Boolean = false,
-    val hasProgressiveStreams: Boolean = true
+    val hasProgressiveStreams: Boolean = true,
+    val usedNativeEngine: Boolean = false,
+    val resolutionLatencyMs: Long = 0L
 ) {
     companion object {
         val DEFAULT_RESOLUTIONS = listOf("360p", "480p", "720p", "1080p", "1440p", "2160p")
@@ -141,6 +143,18 @@ sealed class EngineStatus {
     data object Initializing : EngineStatus()
     data class Ready(val ytDlpVersion: String) : EngineStatus()
     data class Error(val message: String) : EngineStatus()
+}
+
+sealed class PrefetchState {
+    data object Idle : PrefetchState()
+    data class Loading(val url: String) : PrefetchState()
+    data class Ready(
+        val url: String,
+        val mediaInfo: MediaInfo,
+        val latencyMs: Long,
+        val usedNativeEngine: Boolean
+    ) : PrefetchState()
+    data class Fallback(val url: String) : PrefetchState()
 }
 
 data class UpdateInfo(

@@ -32,4 +32,14 @@ class MediaUrlParserTest {
             MediaUrlParser.detectKind("https://youtube.com/playlist?list=PL123")
         )
     }
+
+    @Test
+    fun `extracts youtube videoId and playlistId cleanly`() {
+        assertEquals("dQw4w9WgXcQ", MediaUrlParser.extractVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s"))
+        assertEquals("dQw4w9WgXcQ", MediaUrlParser.extractVideoId("https://youtu.be/dQw4w9WgXcQ"))
+        assertEquals("abc123XYZ", MediaUrlParser.extractVideoId("https://m.youtube.com/shorts/abc123XYZ"))
+        assertEquals("PL_TEST_42", MediaUrlParser.extractPlaylistId("https://www.youtube.com/playlist?list=PL_TEST_42"))
+        assertEquals("PL_TEST_42", MediaUrlParser.extractPlaylistId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL_TEST_42"))
+        assertEquals(null, MediaUrlParser.extractPlaylistId("https://vimeo.com/123?list=fake"))
+    }
 }

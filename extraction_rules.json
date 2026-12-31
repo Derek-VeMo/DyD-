@@ -1,31 +1,63 @@
 {
-  "version": 1,
+  "version": 3,
   "updatedAt": "2026-12-31",
+  "innertubeEnabled": true,
+  "innertubeClients": [
+    {
+      "name": "ANDROID_VR",
+      "version": "1.65.10",
+      "osName": "Android",
+      "osVersion": "12L",
+      "deviceModel": "Quest 3",
+      "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user) gzip",
+      "staggerMs": 0
+    },
+    {
+      "name": "IOS",
+      "version": "20.11.6",
+      "osName": "iPhone",
+      "osVersion": "16.7.7.20H330",
+      "deviceModel": "iPhone10,4",
+      "userAgent": "com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X; en_US)",
+      "staggerMs": 150
+    },
+    {
+      "name": "ANDROID",
+      "version": "20.10.38",
+      "osName": "Android",
+      "osVersion": "14",
+      "deviceModel": "Pixel 8",
+      "userAgent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8) gzip",
+      "staggerMs": 250
+    }
+  ],
+  "rangeChunkSizeMb": 3,
+  "rangeConnectionsPerTrack": 3,
+  "lookaheadCount": 3,
   "youtubeClients": [
-    "android,web",
-    "ios,mweb",
-    "tv,web_safari"
+    "default",
+    "web_embedded,web,tv"
   ],
   "aria2cEnabled": true,
-  "aria2cConnections": 8,
-  "aria2cMinSplitSize": "1M",
-  "concurrentFragments": 8,
-  "httpChunkSize": "10M",
+  "aria2cConnections": 4,
+  "aria2cMinSplitSize": "2M",
+  "concurrentFragments": 2,
+  "httpChunkSize": "2M",
   "hlsNativeDownloader": true,
-  "socketTimeoutSeconds": 12,
-  "retries": 2,
-  "fragmentRetries": 3,
-  "enableRemoteEjsOnChallenge": true,
+  "socketTimeoutSeconds": 10,
+  "retries": 1,
+  "fragmentRetries": 2,
+  "enableRemoteEjsOnChallenge": false,
   "defaultAudioPreferM4a": true,
   "noCheckCertificates": false,
   "perHostOverrides": {
     "youtube.com": {
       "preferStreamCopyMp4": true,
-      "disableAria2c": false
+      "disableAria2c": true
     },
     "youtu.be": {
       "preferStreamCopyMp4": true,
-      "disableAria2c": false
+      "disableAria2c": true
     },
     "tiktok.com": {
       "disableAria2c": true

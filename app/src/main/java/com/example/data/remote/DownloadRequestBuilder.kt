@@ -1,7 +1,6 @@
 package com.example.data.remote
 
 import com.example.data.local.DownloadTaskEntity
-import com.example.data.model.DownloadFormat
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 
@@ -23,89 +22,97 @@ internal object DownloadRequestBuilder {
         isLiveTask: Boolean,
         hasFragmentedStreams: Boolean,
         hasProgressiveStreams: Boolean,
+        isProtocolKnown: Boolean,
         forceDisabled: Boolean,
         strategyAllowsAria2c: Boolean
     ): Boolean {
         if (forceDisabled || !strategyAllowsAria2c || !aria2cAvailable || !rules.aria2cEnabled) return false
         if (isLiveTask) return false
         if (hostOverride?.disableAria2c == true) return false
-        // Fragmented HLS/DASH streams perform better and more reliably on yt-dlp native concurrent fragments
-        if (rules.hlsNativeDownloader && hasFragmentedStreams && !hasProgressiveStreams) return false
+        // Only enable aria2c when we know the source offers progressive HTTP streams without HLS/DASH
+        if (!isProtocolKnown) return false
         if (rules.hlsNativeDownloader && hasFragmentedStreams) return false
-        return true
+        return hasProgressiveStreams
     }
 
+    fun normalizeClientArg(rawClient: String?): String? {
+        val cleaned = rawClient?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        if (cleaned.equals("default", ignoreCase = true) || cleaned.equals("auto", ignoreCase = true)) {
+            return null
+        }
+        return if (cleaned.startsWith("youtube:", ignoreCase = true)) cleaned
+        else "youtube:player_client=$cleaned"
+    }
+
+    /**
+     * Builds at most 2 strategies to avoid slow client-switching cascades:
+     * - Attempt 1: Cached info JSON (when valid) or yt-dlp's own native default client.
+     * - Attempt 2: Single clean fallback (fresh native default if cached failed, or 1 configured fallback client).
+     */
     fun buildStrategies(
         isYouTube: Boolean,
         rules: ExtractionRules,
         hostOverride: HostRuleOverride?,
         hasCachedInfo: Boolean
     ): List<DownloadStrategy> {
-        val strategies = mutableListOf<DownloadStrategy>()
-        if (hasCachedInfo) {
-            strategies.add(
+        val hostArgs = hostOverride?.extractorArgs?.takeIf { it.isNotBlank() }
+        val configuredClients = rules.youtubeClients.map { normalizeClientArg(it) }
+        val primaryFreshArg = if (isYouTube) {
+            hostArgs ?: configuredClients.firstOrNull()
+        } else {
+            hostArgs
+        }
+        val fallbackYouTubeArg = if (isYouTube) {
+            configuredClients.firstOrNull { it != primaryFreshArg }
+                ?: if (primaryFreshArg != null) null else "youtube:player_client=web_embedded,web,tv"
+        } else {
+            null
+        }
+
+        return if (hasCachedInfo) {
+            listOf(
                 DownloadStrategy(
                     extractorArgs = null,
                     useQuickJs = false,
                     allowUnconstrainedFormat = false,
                     forceMp4Merge = isYouTube,
-                    allowAria2c = true,
+                    allowAria2c = !isYouTube,
                     useCachedInfoJson = true
-                )
-            )
-        }
-
-        if (isYouTube) {
-            val hostArgs = hostOverride?.extractorArgs?.takeIf { it.isNotBlank() }
-            val clients = rules.youtubeClients.ifEmpty { listOf("android,web", "ios,mweb") }
-            if (hostArgs != null) {
-                strategies.add(
-                    DownloadStrategy(
-                        extractorArgs = hostArgs,
-                        useQuickJs = true,
-                        allowUnconstrainedFormat = false,
-                        forceMp4Merge = true
-                    )
-                )
-            }
-            clients.forEachIndexed { index, client ->
-                strategies.add(
-                    DownloadStrategy(
-                        extractorArgs = "youtube:player_client=$client",
-                        useQuickJs = true,
-                        allowUnconstrainedFormat = index == clients.lastIndex,
-                        forceMp4Merge = true
-                    )
-                )
-            }
-            // Final unconstrained fallback using yt-dlp default client
-            strategies.add(
+                ),
                 DownloadStrategy(
-                    extractorArgs = null,
+                    extractorArgs = primaryFreshArg,
                     useQuickJs = true,
                     allowUnconstrainedFormat = true,
-                    forceMp4Merge = true
+                    forceMp4Merge = isYouTube,
+                    allowAria2c = !isYouTube
                 )
             )
-        } else {
-            val hostArgs = hostOverride?.extractorArgs?.takeIf { it.isNotBlank() }
-            strategies.add(
+        } else if (isYouTube) {
+            listOf(
                 DownloadStrategy(
-                    extractorArgs = hostArgs,
+                    extractorArgs = primaryFreshArg,
                     useQuickJs = true,
                     allowUnconstrainedFormat = false,
-                    forceMp4Merge = false
-                )
-            )
-            strategies.add(
+                    forceMp4Merge = true,
+                    allowAria2c = false
+                ),
                 DownloadStrategy(
-                    extractorArgs = hostArgs,
+                    extractorArgs = fallbackYouTubeArg,
                     useQuickJs = true,
                     allowUnconstrainedFormat = true,
-                    forceMp4Merge = false
+                    forceMp4Merge = true,
+                    allowAria2c = false
                 )
-            )
-            strategies.add(
+            ).distinctBy { it.extractorArgs to it.allowUnconstrainedFormat }
+        } else {
+            listOf(
+                DownloadStrategy(
+                    extractorArgs = primaryFreshArg,
+                    useQuickJs = true,
+                    allowUnconstrainedFormat = false,
+                    forceMp4Merge = false,
+                    allowAria2c = true
+                ),
                 DownloadStrategy(
                     extractorArgs = null,
                     useQuickJs = false,
@@ -115,7 +122,6 @@ internal object DownloadRequestBuilder {
                 )
             )
         }
-        return strategies
     }
 
     fun build(
@@ -164,18 +170,17 @@ internal object DownloadRequestBuilder {
             hostOverride?.referer?.let { addOption("--referer", it) }
 
             if (useAria2c) {
-                val conns = rules.aria2cConnections.coerceIn(1, 16)
+                val conns = rules.aria2cConnections.coerceIn(1, 8)
                 val minSplit = rules.aria2cMinSplitSize
                 addOption("--downloader", "libaria2c.so")
                 addOption(
                     "--downloader-args",
-                    "aria2c:--min-split-size=$minSplit --max-connection-per-server=$conns --split=$conns --max-concurrent-downloads=$conns --file-allocation=none --summary-interval=1 --retry-wait=2 --max-tries=5"
+                    "aria2c:--min-split-size=$minSplit --max-connection-per-server=$conns --split=$conns --max-concurrent-downloads=$conns --file-allocation=none --summary-interval=1 --retry-wait=2 --max-tries=3"
                 )
             } else {
-                addOption("--concurrent-fragments", rules.concurrentFragments.coerceIn(1, 16).toString())
+                addOption("--concurrent-fragments", rules.concurrentFragments.coerceIn(1, 8).toString())
                 addOption("--http-chunk-size", rules.httpChunkSize)
                 addOption("--buffer-size", "64K")
-                addOption("--throttled-rate", "100K")
             }
 
             if (strategy.useQuickJs && !qjsPath.isNullOrBlank()) {
@@ -221,7 +226,6 @@ internal object DownloadRequestBuilder {
                 )
                 if (strategy.forceMp4Merge) {
                     addOption("--merge-output-format", "mp4")
-                    addOption("--postprocessor-args", "Merger+ffmpeg_o:-movflags +faststart")
                 }
 
                 if (!task.subtitleLanguage.isNullOrBlank()) {
@@ -237,5 +241,5 @@ internal object DownloadRequestBuilder {
         }
     }
 
-    fun isM4aTask(task: DownloadTaskEntity): Boolean = task.parsedFormat == DownloadFormat.AUDIO_M4A
+    fun isM4aTask(task: DownloadTaskEntity): Boolean = task.parsedFormat == com.example.data.model.DownloadFormat.AUDIO_M4A
 }

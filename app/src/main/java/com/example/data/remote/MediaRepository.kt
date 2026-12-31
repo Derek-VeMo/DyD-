@@ -16,6 +16,7 @@ import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.example.DownloadWorker
@@ -39,8 +40,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,8 +108,14 @@ class MediaRepository(
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val progressUpdates = Channel<ProgressUpdate>(Channel.UNLIMITED)
     private val activeTaskIds = ConcurrentHashMap.newKeySet<Long>()
+    private val activeNativeJobs = ConcurrentHashMap<Long, Job>()
+    private val lookaheadInFlight = ConcurrentHashMap.newKeySet<String>()
     private val infoCache = MediaInfoCache(context.cacheDir)
+    private val innerTubeClient = InnerTubeClient()
+    private val rangeDownloader = ParallelRangeDownloader()
     private val autoUpdatedThisSession = AtomicBoolean(false)
+    private val jsRuntimeSupported = AtomicBoolean(true)
+    private val remoteComponentsSupported = AtomicBoolean(true)
 
     @Volatile
     private var maxConcurrency = 1
@@ -227,6 +236,60 @@ class MediaRepository(
         }
     }
 
+    /**
+     * Lightweight background prefetch using native InnerTube ONLY (never spawns yt-dlp Python
+     * or downloads media bytes). Used on ACTION_SEND and debounced URL paste.
+     */
+    suspend fun prefetchYouTubeInfo(url: String): Result<MediaInfo> = withContext(Dispatchers.IO) {
+        val normalizedUrl = url.trim()
+        val rules = rulesManager.currentRules()
+        if (!rules.innertubeEnabled || !MediaUrlParser.isYouTubeUrl(normalizedUrl)) {
+            return@withContext Result.failure(UnsupportedOperationException("No aplicable para prefetch nativo."))
+        }
+        val detectedKind = MediaUrlParser.detectKind(normalizedUrl)
+        if (detectedKind == MediaKind.PLAYLIST) {
+            val playlistId = MediaUrlParser.extractPlaylistId(normalizedUrl)
+                ?: return@withContext Result.failure(IllegalArgumentException("Sin ID de playlist."))
+            val startedMs = System.currentTimeMillis()
+            return@withContext innerTubeClient.fetchPlaylist(playlistId).map { page ->
+                MediaInfo(
+                    url = normalizedUrl,
+                    title = page.title,
+                    channel = page.author,
+                    thumbnailUrl = page.entries.firstOrNull()?.thumbnailUrl,
+                    durationLabel = "${page.entries.size} ítems",
+                    kind = MediaKind.PLAYLIST,
+                    availability = Availability.PUBLIC,
+                    isPreviewOnly = false,
+                    availableResolutions = MediaInfo.DEFAULT_RESOLUTIONS,
+                    availableBitrates = MediaInfo.DEFAULT_BITRATES,
+                    audioTracks = MediaInfo.DEFAULT_AUDIO_TRACKS,
+                    subtitles = MediaInfo.DEFAULT_SUBTITLES,
+                    playlistEntries = page.entries,
+                    usedNativeEngine = true,
+                    resolutionLatencyMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                )
+            }
+        }
+        if (detectedKind == MediaKind.LIVE) {
+            return@withContext Result.failure(UnsupportedOperationException("Directo usa respaldo yt-dlp."))
+        }
+        val videoId = MediaUrlParser.extractVideoId(normalizedUrl)
+            ?: return@withContext Result.failure(IllegalArgumentException("Sin ID de video."))
+        innerTubeClient.resolvePlayer(videoId, rules).mapCatching { playerResult ->
+            if (playerResult.isUnavailable && !playerResult.isMembersOnly) {
+                throw IllegalStateException(playerResult.unavailableReason ?: "Video no disponible.")
+            }
+            if (!playerResult.isMembersOnly && !playerResult.hasDirectStreams) {
+                throw IllegalStateException("Sin flujos directos en InnerTube.")
+            }
+            InnerTubeParser.toMediaInfo(normalizedUrl, playerResult).copy(
+                usedNativeEngine = true,
+                resolutionLatencyMs = playerResult.latencyMs
+            )
+        }
+    }
+
     suspend fun fetchMediaInfo(url: String): Result<MediaInfo> = withContext(Dispatchers.IO) {
         val normalizedUrl = url.trim()
         if (!MediaUrlParser.isValidMediaUrl(normalizedUrl)) {
@@ -235,13 +298,24 @@ class MediaRepository(
             )
         }
 
+        val detectedKind = MediaUrlParser.detectKind(normalizedUrl)
+        val rules = rulesManager.currentRules()
+
+        // Fast native InnerTube path for YouTube videos & playlists (300-600 ms vs 5-15 s cold Python)
+        if (rules.innertubeEnabled && MediaUrlParser.isYouTubeUrl(normalizedUrl) && detectedKind != MediaKind.LIVE) {
+            val nativeAttempt = prefetchYouTubeInfo(normalizedUrl)
+            if (nativeAttempt.isSuccess) {
+                return@withContext nativeAttempt
+            }
+            Log.d(TAG, "InnerTube falló o sin flujos directos (${nativeAttempt.exceptionOrNull()?.message}), usando respaldo yt-dlp.")
+        }
+
         if (!ensureEngineReady()) {
             val message = (_engineStatus.value as? EngineStatus.Error)?.message
                 ?: "No se pudo inicializar el extractor local."
             return@withContext Result.failure(IllegalStateException(message))
         }
 
-        val detectedKind = MediaUrlParser.detectKind(normalizedUrl)
         try {
             val mediaInfo = if (detectedKind == MediaKind.PLAYLIST) {
                 extractPlaylistFast(normalizedUrl)
@@ -282,18 +356,26 @@ class MediaRepository(
         val isYouTube = MediaUrlParser.isYouTubeUrl(url)
         val qjsPath = findQuickJsBinaryPath()
         val primaryClient = if (isYouTube) {
-            hostOverride?.extractorArgs ?: "youtube:player_client=${rules.youtubeClients.firstOrNull() ?: "android,web"}"
+            hostOverride?.extractorArgs ?: DownloadRequestBuilder.normalizeClientArg(rules.youtubeClients.firstOrNull())
         } else {
             hostOverride?.extractorArgs
         }
+        val fallbackClient = if (isYouTube) {
+            rules.youtubeClients
+                .map { DownloadRequestBuilder.normalizeClientArg(it) }
+                .firstOrNull { it != primaryClient }
+                ?: if (primaryClient != null) null else "youtube:player_client=web_embedded,web,tv"
+        } else {
+            null
+        }
 
+        // At most 2 extraction attempts: native default first, then 1 fallback
         val attempts = buildList {
             add(primaryClient)
-            if (isYouTube && rules.youtubeClients.size > 1) {
-                add("youtube:player_client=${rules.youtubeClients[1]}")
+            if (isYouTube && fallbackClient != primaryClient) {
+                add(fallbackClient)
             }
-            if (isYouTube) add(null)
-        }.distinct()
+        }
 
         var lastError: Throwable? = null
         for ((idx, extractorArgs) in attempts.withIndex()) {
@@ -307,9 +389,11 @@ class MediaRepository(
                 if (rules.noCheckCertificates) addOption("--no-check-certificates")
                 hostOverride?.userAgent?.let { addOption("--user-agent", it) }
                 hostOverride?.referer?.let { addOption("--referer", it) }
-                if (!qjsPath.isNullOrBlank()) addOption("--js-runtimes", "quickjs:$qjsPath")
+                if (jsRuntimeSupported.get() && !qjsPath.isNullOrBlank()) {
+                    addOption("--js-runtimes", "quickjs:$qjsPath")
+                }
                 if (!extractorArgs.isNullOrBlank()) addOption("--extractor-args", extractorArgs)
-                if (idx > 0 && rules.enableRemoteEjsOnChallenge) {
+                if (idx > 0 && remoteComponentsSupported.get() && rules.enableRemoteEjsOnChallenge) {
                     addOption("--remote-components", "ejs:github")
                 }
             }
@@ -329,6 +413,15 @@ class MediaRepository(
                 if (err is CancellationException) throw err
                 lastError = err
                 val msg = err.localizedMessage ?: err.message.orEmpty()
+                if (isUnknownOptionError(msg)) {
+                    val lower = msg.lowercase(Locale.ROOT)
+                    if (lower.contains("remote-components")) remoteComponentsSupported.set(false)
+                    if (lower.contains("js-runtimes")) {
+                        jsRuntimeSupported.set(false)
+                        remoteComponentsSupported.set(false)
+                    }
+                    continue
+                }
                 if (isStrictMembersOnlyError(msg) || isPrivateOrUnavailableError(msg) || isUnsupportedUrlError(msg)) {
                     throw err
                 }
@@ -367,8 +460,9 @@ class MediaRepository(
             addOption("--socket-timeout", rules.socketTimeoutSeconds.toString())
             addOption("--retries", "1")
             if (MediaUrlParser.isYouTubeUrl(url)) {
-                val client = rules.youtubeClients.firstOrNull() ?: "android,web"
-                addOption("--extractor-args", "youtube:player_client=$client")
+                DownloadRequestBuilder.normalizeClientArg(rules.youtubeClients.firstOrNull())?.let {
+                    addOption("--extractor-args", it)
+                }
             }
         }
 
@@ -473,6 +567,7 @@ class MediaRepository(
             val request = OneTimeWorkRequestBuilder<DownloadWorker>()
                 .setInputData(workDataOf(DownloadWorker.KEY_TASK_ID to taskId))
                 .setConstraints(constraints)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                 .addTag(DownloadWorker.TAG_DOWNLOAD)
                 .build()
@@ -496,12 +591,36 @@ class MediaRepository(
 
     suspend fun onWorkerCancelled(taskId: Long) {
         clearLiveProgress(taskId)
+        activeNativeJobs.remove(taskId)?.cancel()
         val task = taskDao.getById(taskId)
         val processId = task?.remoteJobId ?: "pulso_task_$taskId"
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
         if (task != null && task.parsedStatus in ACTIVE_DOWNLOAD_STATUSES) {
             taskDao.updateCancelledIfActive(taskId)
             File(context.cacheDir, "downloads/$taskId").deleteRecursively()
+        }
+    }
+
+    private fun triggerLookaheadForNextTasks(currentTaskId: Long) {
+        val rules = rulesManager.currentRules()
+        if (!rules.innertubeEnabled) return
+        val lookaheadLimit = rules.lookaheadCount.coerceIn(1, 5)
+        repoScope.launch {
+            runCatching {
+                val upcoming = taskDao.getQueuedTasks(currentTaskId, lookaheadLimit)
+                for (nextTask in upcoming) {
+                    if (nextTask.parsedMediaKind == MediaKind.LIVE) continue
+                    if (!MediaUrlParser.isYouTubeUrl(nextTask.sourceUrl)) continue
+                    val videoId = MediaUrlParser.extractVideoId(nextTask.sourceUrl) ?: continue
+                    if (innerTubeClient.cache.getValidPlayer(videoId) != null) continue
+                    if (!lookaheadInFlight.add(videoId)) continue
+                    try {
+                        innerTubeClient.resolvePlayer(videoId, rules)
+                    } finally {
+                        lookaheadInFlight.remove(videoId)
+                    }
+                }
+            }
         }
     }
 
@@ -635,10 +754,41 @@ class MediaRepository(
         }
 
         val cachedInfo = infoCache.getValid(task.sourceUrl)
-        val prepLabel = if (cachedInfo != null) {
-            "Iniciando al instante (caché listo)…"
+        val rules = rulesManager.currentRules()
+        val workDir = File(context.cacheDir, "downloads/$taskId").apply { mkdirs() }
+        val isAudio = task.parsedFormat.isAudio
+        val isM4aFast = DownloadRequestBuilder.isM4aTask(task)
+        val isLiveTask = task.parsedMediaKind == MediaKind.LIVE
+        val height = if (!isAudio) {
+            task.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 720
         } else {
-            "Preparando extracción…"
+            720
+        }
+
+        // Sliding-window lookahead: warm up the next 2-3 queued YouTube tasks while this one runs
+        triggerLookaheadForNextTasks(taskId)
+
+        // Native InnerTube + Parallel Range + MediaMuxer fast path (no Python cold start!)
+        if (rules.innertubeEnabled && MediaUrlParser.isYouTubeUrl(task.sourceUrl) && !isLiveTask) {
+            val nativeOutcome = tryNativeDownload(
+                task = task,
+                workDir = workDir,
+                rules = rules,
+                isAudio = isAudio,
+                isM4aFast = isM4aFast,
+                height = height,
+                isLiveTask = isLiveTask,
+                onProgressUpdate = onProgressUpdate
+            )
+            if (nativeOutcome != null) {
+                return nativeOutcome
+            }
+        }
+
+        val prepLabel = if (cachedInfo != null) {
+            "Respaldo yt-dlp (caché listo)…"
+        } else {
+            "Respaldo yt-dlp · preparando…"
         }
         taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 0, null, prepLabel)
         setLiveProgress(taskId, prepLabel)
@@ -655,27 +805,14 @@ class MediaRepository(
         val processId = "pulso_task_$taskId"
         taskDao.updateRemoteJobId(taskId, processId)
 
-        val workDir = File(context.cacheDir, "downloads/$taskId").apply { mkdirs() }
-        val rules = rulesManager.currentRules()
         val hostOverride = rules.overrideForUrl(task.sourceUrl)
-
-        val isAudio = task.parsedFormat.isAudio
-        val isM4aFast = DownloadRequestBuilder.isM4aTask(task)
         val bitrate = if (isAudio) {
             task.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: settings.defaultAudioBitrateKbps
         } else {
             settings.defaultAudioBitrateKbps
         }
-        val height = if (!isAudio) {
-            task.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 720
-        } else {
-            720
-        }
 
         val qjsPath = findQuickJsBinaryPath()
-        val isLiveTask = task.parsedMediaKind == MediaKind.LIVE
-        var disableJsRuntimeFlags = false
-        var disableRemoteComponents = true
         var forceDisableAria2c = false
         var dnsRetryCount = 0
 
@@ -704,7 +841,8 @@ class MediaRepository(
                 aria2cAvailable = aria2cAvailable,
                 isLiveTask = isLiveTask,
                 hasFragmentedStreams = cachedInfo?.hasFragmentedStreams ?: false,
-                hasProgressiveStreams = cachedInfo?.hasProgressiveStreams ?: true,
+                hasProgressiveStreams = cachedInfo?.hasProgressiveStreams ?: false,
+                isProtocolKnown = cachedInfo != null,
                 forceDisabled = forceDisableAria2c,
                 strategyAllowsAria2c = strategy.allowAria2c
             )
@@ -720,13 +858,14 @@ class MediaRepository(
                 rules = rules,
                 hostOverride = hostOverride,
                 cachedInfoFile = cachedInfo?.infoJsonFile,
-                qjsPath = if (disableJsRuntimeFlags) null else qjsPath,
+                qjsPath = if (jsRuntimeSupported.get()) qjsPath else null,
                 useRemoteComponents = strategy.useQuickJs &&
-                    !disableJsRuntimeFlags &&
-                    !disableRemoteComponents &&
+                    jsRuntimeSupported.get() &&
+                    remoteComponentsSupported.get() &&
+                    index > 0 &&
                     rules.enableRemoteEjsOnChallenge,
                 useAria2c = useAria2cForAttempt,
-                forceIpv4 = index > 1
+                forceIpv4 = false
             )
 
             var lastSavedProgress = -1
@@ -734,9 +873,9 @@ class MediaRepository(
             var lastReportedStatus: String? = null
             try {
                 val startHint = when {
-                    strategy.useCachedInfoJson && useAria2cForAttempt -> "Descarga segmentada (aria2c)…"
-                    strategy.useCachedInfoJson -> "Descarga por fragmentos paralelos…"
-                    else -> latestBeforeAttempt.progressText ?: "Descargando…"
+                    strategy.useCachedInfoJson -> "Iniciando descarga directa…"
+                    index == 0 -> "Conectando…"
+                    else -> "Probando respaldo único…"
                 }
                 taskDao.updateStateIfActive(
                     taskId,
@@ -900,55 +1039,49 @@ class MediaRepository(
                 if (isUnknownOptionError(msg)) {
                     val lower = msg.lowercase(Locale.ROOT)
                     if (lower.contains("remote-components")) {
-                        disableRemoteComponents = true
+                        remoteComponentsSupported.set(false)
                     } else if (lower.contains("js-runtimes")) {
-                        disableJsRuntimeFlags = true
-                        disableRemoteComponents = true
+                        jsRuntimeSupported.set(false)
+                        remoteComponentsSupported.set(false)
                     }
                     if (autoUpdatedThisSession.compareAndSet(false, true)) {
-                        resetProgressForAttempt(taskId, "Actualizando el extractor…")
+                        resetProgressForAttempt(taskId, "Actualizando yt-dlp…")
                         val updateResult = updateEngineBinary(forceNightly = true)
                         if (updateResult.isFailure) {
                             autoUpdatedThisSession.set(false)
                         } else {
-                            disableJsRuntimeFlags = false
-                            disableRemoteComponents = false
+                            jsRuntimeSupported.set(true)
+                            remoteComponentsSupported.set(true)
                         }
                     }
                     if (index < strategies.lastIndex) {
-                        resetProgressForAttempt(taskId, "Reintentando con otro cliente…")
+                        resetProgressForAttempt(taskId, "Probando respaldo único…")
                     }
                     continue
                 }
 
                 if (isAria2cError(msg) && !forceDisableAria2c) {
                     forceDisableAria2c = true
-                    resetProgressForAttempt(taskId, "Cambiando a fragmentos nativos…")
+                    resetProgressForAttempt(taskId, "Cambiando a descarga directa…")
                     continue
                 }
 
                 val isForbidden = isHttp403Error(msg)
-                val shouldRetryWithFallback = strategy.useCachedInfoJson ||
-                    isForbidden ||
-                    isFormatNotAvailableError(msg) ||
-                    isJsChallengeError(msg)
+                val shouldRetryWithFallback = index < strategies.lastIndex && (
+                    strategy.useCachedInfoJson ||
+                        isForbidden ||
+                        isFormatNotAvailableError(msg) ||
+                        isJsChallengeError(msg)
+                    )
 
                 if (shouldRetryWithFallback) {
-                    if (isForbidden && !strategy.useCachedInfoJson) {
-                        clearYtDlpCache()
-                        forceDisableAria2c = true
+                    forceDisableAria2c = true
+                    val hint = if (strategy.useCachedInfoJson) {
+                        "Renovando enlace una vez…"
+                    } else {
+                        "Probando respaldo único…"
                     }
-                    if ((isJsChallengeError(msg) || isForbidden) && rules.enableRemoteEjsOnChallenge) {
-                        disableRemoteComponents = false
-                    }
-                    if (index < strategies.lastIndex) {
-                        val hint = if (strategy.useCachedInfoJson) {
-                            "Renovando enlace del video…"
-                        } else {
-                            "Reintentando con otro cliente…"
-                        }
-                        resetProgressForAttempt(taskId, hint)
-                    }
+                    resetProgressForAttempt(taskId, hint)
                     continue
                 }
 
@@ -970,6 +1103,200 @@ class MediaRepository(
         }
         taskDao.updateStateIfActive(taskId, DownloadStatus.FAILED.name, 0, finalMsg)
         return DownloadOutcome.Failed
+    }
+
+    /**
+     * Attempts ultra-fast native download via InnerTube + Parallel HTTP Range + MediaMuxer.
+     * Returns null when the task should seamlessly fall back to yt-dlp/FFmpeg.
+     */
+    private suspend fun tryNativeDownload(
+        task: DownloadTaskEntity,
+        workDir: File,
+        rules: ExtractionRules,
+        isAudio: Boolean,
+        isM4aFast: Boolean,
+        height: Int,
+        isLiveTask: Boolean,
+        onProgressUpdate: (title: String, progress: Int, text: String, indeterminate: Boolean) -> Unit
+    ): DownloadOutcome? {
+        val taskId = task.id
+        val videoId = MediaUrlParser.extractVideoId(task.sourceUrl) ?: return null
+        val includeSubtitles = !isAudio && !task.subtitleLanguage.isNullOrBlank()
+        if (includeSubtitles || (isAudio && !isM4aFast)) return null
+
+        val cached = innerTubeClient.cache.getValidPlayer(videoId)
+        val initialLabel = if (cached != null) {
+            "Rápido nativo · iniciando al instante…"
+        } else {
+            "Rápido nativo · resolviendo…"
+        }
+        taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 0, null, initialLabel)
+        setLiveProgress(taskId, initialLabel)
+        onProgressUpdate(task.title, 0, initialLabel, true)
+
+        for (attempt in 0..1) {
+            val latestBefore = taskDao.getById(taskId)
+            if (latestBefore == null ||
+                latestBefore.parsedStatus == DownloadStatus.CANCELLED ||
+                latestBefore.parsedStatus == DownloadStatus.PAUSED
+            ) {
+                if (latestBefore?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
+                return DownloadOutcome.PausedOrCancelled
+            }
+
+            val bypassCache = attempt > 0
+            val resolveResult = innerTubeClient.resolvePlayer(videoId, rules, bypassCache = bypassCache)
+            val playerResult = resolveResult.getOrNull() ?: return null
+
+            if (playerResult.isMembersOnly) {
+                workDir.deleteRecursively()
+                taskDao.updateStateIfActive(
+                    taskId,
+                    DownloadStatus.MEMBERS_ONLY.name,
+                    0,
+                    "La plataforma requiere una membresía activa para descargar este contenido."
+                )
+                return DownloadOutcome.MembersOnly
+            }
+            if (playerResult.isUnavailable) {
+                // Let yt-dlp double-check edge cases unless clearly unavailable
+                return null
+            }
+
+            val decision = InnerTubeParser.chooseNativePlan(
+                result = playerResult,
+                isAudio = isAudio,
+                isM4aFast = isM4aFast,
+                targetHeight = height,
+                audioTrackLabel = task.audioTrackLabel,
+                includeSubtitles = includeSubtitles,
+                isLiveTask = isLiveTask
+            )
+
+            val plan = when (decision) {
+                is NativeRouteDecision.NativeDirect -> decision.plan
+                is NativeRouteDecision.FallbackYtDlp -> {
+                    Log.d(TAG, "Delegando tarea $taskId a respaldo yt-dlp: ${decision.reason}")
+                    return null
+                }
+            }
+
+            val startText = "Rápido nativo (${plan.clientName}) · conectando…"
+            taskDao.updateStateIfActive(taskId, DownloadStatus.DOWNLOADING.name, 0, null, startText)
+            setLiveProgress(taskId, startText)
+            onProgressUpdate(playerResult.title.ifBlank { task.title }, 0, startText, plan.expectedTotalBytes <= 0L)
+
+            val downloadResult = try {
+                coroutineScope {
+                    val currentJob = coroutineContext[Job]
+                    if (currentJob != null) activeNativeJobs[taskId] = currentJob
+                    try {
+                        rangeDownloader.downloadPlan(
+                            plan = plan,
+                            workDir = workDir,
+                            chunkSizeBytes = rules.rangeChunkSizeBytes,
+                            connectionsPerTrack = rules.rangeConnectionsPerTrack,
+                            socketTimeoutSeconds = rules.socketTimeoutSeconds,
+                            onProgress = { snapshot ->
+                                val statusLine = snapshot.formatStatus("Rápido nativo")
+                                setLiveProgress(taskId, statusLine)
+                                progressUpdates.trySend(
+                                    ProgressUpdate.Report(
+                                        taskId = taskId,
+                                        status = DownloadStatus.DOWNLOADING.name,
+                                        progress = snapshot.percent,
+                                        progressText = statusLine
+                                    )
+                                )
+                                onProgressUpdate(
+                                    playerResult.title.ifBlank { task.title },
+                                    snapshot.percent,
+                                    statusLine,
+                                    snapshot.totalBytes <= 0L
+                                )
+                            }
+                        )
+                    } finally {
+                        activeNativeJobs.remove(taskId)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                val latest = taskDao.getById(taskId)
+                if (latest == null || latest.parsedStatus == DownloadStatus.CANCELLED) {
+                    workDir.deleteRecursively()
+                }
+                return DownloadOutcome.PausedOrCancelled
+            } catch (forbidden: Http403Exception) {
+                innerTubeClient.cache.invalidatePlayer(videoId)
+                if (attempt == 0) {
+                    resetProgressForAttempt(taskId, "Renovando enlace nativo…")
+                    continue
+                }
+                Log.w(TAG, "HTTP 403 persistente en descarga nativa ($videoId), pasando a respaldo yt-dlp.")
+                return null
+            } catch (storage: InsufficientStorageException) {
+                workDir.deleteRecursively()
+                taskDao.updateStateIfActive(
+                    taskId,
+                    DownloadStatus.FAILED.name,
+                    0,
+                    storage.message ?: "Espacio insuficiente en el dispositivo."
+                )
+                return DownloadOutcome.Failed
+            } catch (err: Throwable) {
+                Log.w(TAG, "Descarga nativa falló (${err.message}), pasando a respaldo yt-dlp.")
+                return null
+            }
+
+            flushProgressUpdates()
+            val latestAfterDl = taskDao.getById(taskId)
+            if (latestAfterDl == null ||
+                latestAfterDl.parsedStatus == DownloadStatus.CANCELLED ||
+                latestAfterDl.parsedStatus == DownloadStatus.PAUSED
+            ) {
+                if (latestAfterDl?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
+                return DownloadOutcome.PausedOrCancelled
+            }
+
+            val (videoFile, audioFile) = downloadResult
+            val baseName = sanitizeFileName(playerResult.title.ifBlank { task.title })
+
+            val finalOutputFile: File
+            val outputName: String
+            val mimeType: String
+
+            if (plan.isAudioOnly) {
+                finalOutputFile = audioFile ?: return null
+                outputName = "$baseName.m4a"
+                mimeType = "audio/mp4"
+            } else if (plan.needsMux && videoFile != null && audioFile != null) {
+                val muxLabel = "Uniendo MP4 (sin recodificar)…"
+                taskDao.updateStateIfActive(taskId, DownloadStatus.CONVERTING.name, 98, null, muxLabel)
+                setLiveProgress(taskId, muxLabel)
+                onProgressUpdate(playerResult.title.ifBlank { task.title }, 98, muxLabel, true)
+
+                val muxedFile = File(workDir, "$baseName.mp4")
+                val muxResult = runCatching {
+                    NativeMp4Muxer.muxVideoAndAudio(videoFile, audioFile, muxedFile)
+                }
+                if (muxResult.isFailure) {
+                    Log.w(TAG, "MediaMuxer falló (${muxResult.exceptionOrNull()?.message}), delegando a respaldo yt-dlp/FFmpeg.")
+                    return null
+                }
+                finalOutputFile = muxedFile
+                outputName = "$baseName.mp4"
+                mimeType = "video/mp4"
+            } else {
+                finalOutputFile = videoFile ?: return null
+                outputName = "$baseName.mp4"
+                mimeType = "video/mp4"
+            }
+
+            saveFileToMediaStore(taskId, finalOutputFile, outputName, mimeType)
+            workDir.deleteRecursively()
+            return DownloadOutcome.Completed
+        }
+        return null
     }
 
     private fun findQuickJsBinaryPath(): String? {
@@ -1051,6 +1378,7 @@ class MediaRepository(
 
     suspend fun cancelTask(taskId: Long) {
         clearLiveProgress(taskId)
+        activeNativeJobs.remove(taskId)?.cancel()
         val task = taskDao.getById(taskId)
         val processId = task?.remoteJobId ?: "pulso_task_$taskId"
         taskDao.updateCancelledIfActive(taskId)
@@ -1063,6 +1391,7 @@ class MediaRepository(
         clearLiveProgress(taskId)
         val task = taskDao.getById(taskId) ?: return
         if (taskDao.updatePausedIfActive(taskId) > 0) {
+            activeNativeJobs.remove(taskId)?.cancel()
             val processId = task.remoteJobId ?: "pulso_task_$taskId"
             WorkManager.getInstance(context).cancelUniqueWork(DownloadWorker.uniqueWorkName(taskId))
             runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
@@ -1073,6 +1402,7 @@ class MediaRepository(
 
     suspend fun deleteTask(taskId: Long) {
         clearLiveProgress(taskId)
+        activeNativeJobs.remove(taskId)?.cancel()
         val task = taskDao.getById(taskId)
         val processId = task?.remoteJobId ?: "pulso_task_$taskId"
         taskDao.updateCancelledIfActive(taskId)

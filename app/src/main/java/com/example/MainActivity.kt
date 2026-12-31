@@ -158,6 +158,7 @@ private fun PulsoRoot(viewModel: MainViewModel) {
     val rulesStatus by viewModel.rulesStatus.collectAsStateWithLifecycle()
     val isUpdatingEngine by viewModel.isUpdatingEngine.collectAsStateWithLifecycle()
     val isUpdatingRules by viewModel.isUpdatingRules.collectAsStateWithLifecycle()
+    val prefetchState by viewModel.prefetchState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val liveProgressInfo by viewModel.liveProgressInfo.collectAsStateWithLifecycle()
 
@@ -357,7 +358,8 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                                 onDeleteTask = viewModel::deleteTask,
                                 onOpenTask = openTask,
                                 onShareTask = shareTask,
-                                liveProgressInfo = liveProgressInfo
+                                liveProgressInfo = liveProgressInfo,
+                                prefetchState = prefetchState
                             )
                             AppTab.QUEUE -> QueueScreen(
                                 tasks = tasks,

@@ -1,0 +1,257 @@
+package com.example.data.remote
+
+import com.example.data.model.PlaylistEntry
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+
+class InnerTubeClient(
+    val cache: InnerTubeCache = InnerTubeCache(),
+    private val httpClient: OkHttpClient = SharedHttpClient.forApi(8L)
+) {
+    private companion object {
+        const val PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        const val BROWSE_ENDPOINT = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
+        const val WEB_CLIENT_VERSION = "2.20250401.00.00"
+        const val WEB_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+
+    /**
+     * Resolves video formats via staggered parallel racing (e.g. ANDROID_VR -> +150 ms IOS -> +250 ms ANDROID).
+     * Cancels slower clients immediately as soon as any client returns valid direct streams.
+     */
+    suspend fun resolvePlayer(
+        videoId: String,
+        rules: ExtractionRules,
+        bypassCache: Boolean = false
+    ): Result<InnerTubePlayerResult> = withContext(Dispatchers.IO) {
+        if (!bypassCache) {
+            cache.getValidPlayer(videoId)?.let { cached ->
+                return@withContext Result.success(cached)
+            }
+        }
+
+        val profiles = rules.innertubeClients.ifEmpty { ExtractionRules.DEFAULT_INNERTUBE_CLIENTS }
+        val startNs = System.nanoTime()
+
+        coroutineScope {
+            val winnerFound = AtomicBoolean(false)
+            val outcomes = Channel<Result<InnerTubePlayerResult>>(capacity = profiles.size)
+            val jobs = mutableListOf<Job>()
+
+            for (profile in profiles) {
+                val job = launch {
+                    if (profile.staggerMs > 0L) {
+                        delay(profile.staggerMs)
+                    }
+                    if (winnerFound.get()) {
+                        outcomes.trySend(Result.failure(CancellationException("Cancelled after faster winner")))
+                        return@launch
+                    }
+                    val attempt = fetchPlayerWithProfile(videoId, profile, startNs)
+                    attempt.getOrNull()?.let { parsed ->
+                        if (parsed.visitorData != null) {
+                            cache.putVisitorData(parsed.visitorData)
+                        }
+                        if (parsed.hasDirectStreams || parsed.isMembersOnly) {
+                            winnerFound.set(true)
+                        }
+                    }
+                    outcomes.trySend(attempt)
+                }
+                jobs.add(job)
+            }
+
+            var bestFallback: InnerTubePlayerResult? = null
+            var lastError: Throwable? = null
+            var received = 0
+
+            while (received < profiles.size) {
+                val res = outcomes.receive()
+                received++
+                val value = res.getOrNull()
+                if (value != null) {
+                    if (value.isMembersOnly) {
+                        jobs.forEach { it.cancel() }
+                        cache.putPlayer(value)
+                        return@coroutineScope Result.success(value)
+                    }
+                    if (value.hasDirectStreams) {
+                        jobs.forEach { it.cancel() }
+                        cache.putPlayer(value)
+                        return@coroutineScope Result.success(value)
+                    }
+                    if (bestFallback == null || value.streams.size > bestFallback.streams.size) {
+                        bestFallback = value
+                    }
+                } else {
+                    val err = res.exceptionOrNull()
+                    if (err != null && err !is CancellationException) {
+                        lastError = err
+                    }
+                }
+            }
+
+            if (bestFallback != null) {
+                Result.success(bestFallback)
+            } else {
+                Result.failure(lastError ?: IOException("InnerTube no devolvió formatos válidos."))
+            }
+        }
+    }
+
+    private fun fetchPlayerWithProfile(
+        videoId: String,
+        profile: InnerTubeClientProfile,
+        raceStartNs: Long
+    ): Result<InnerTubePlayerResult> = runCatching {
+        val apiKey = cache.getApiKey()
+        val url = if (!apiKey.isNullOrBlank()) "$PLAYER_ENDPOINT&key=$apiKey" else PLAYER_ENDPOINT
+        val visitorData = cache.getVisitorData()
+
+        val clientObj = JSONObject().apply {
+            put("clientName", profile.name)
+            put("clientVersion", profile.version)
+            put("hl", "es")
+            put("gl", "US")
+            put("osName", profile.osName)
+            put("osVersion", profile.osVersion)
+            put("deviceModel", profile.deviceModel)
+            if (!visitorData.isNullOrBlank()) {
+                put("visitorData", visitorData)
+            }
+            if (profile.name == "ANDROID_VR") {
+                put("deviceMake", "Oculus")
+            } else if (profile.name == "IOS") {
+                put("deviceMake", "Apple")
+            }
+        }
+
+        val payload = JSONObject().apply {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            put("context", JSONObject().put("client", clientObj))
+        }
+
+        val requestBuilder = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", profile.userAgent)
+            .header("Origin", "https://www.youtube.com")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+
+        if (!visitorData.isNullOrBlank()) {
+            requestBuilder.header("X-Goog-Visitor-Id", visitorData)
+        }
+
+        httpClient.newCall(requestBuilder.build()).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("InnerTube ${profile.name} HTTP ${response.code}")
+            }
+            val body = response.body?.string().orEmpty()
+            if (body.isBlank()) throw IOException("Respuesta vacía de InnerTube (${profile.name})")
+            val latencyMs = ((System.nanoTime() - raceStartNs) / 1_000_000L).coerceAtLeast(1L)
+            InnerTubeParser.parsePlayerResponse(
+                videoId = videoId,
+                clientName = profile.name,
+                userAgent = profile.userAgent,
+                rawJson = body,
+                fetchedAtMs = System.currentTimeMillis(),
+                latencyMs = latencyMs
+            )
+        }
+    }
+
+    /**
+     * Fetches playlist entries rapidly via /youtubei/v1/browse and paginates on demand
+     * using continuation tokens up to [maxItems] without resolving individual video URLs.
+     */
+    suspend fun fetchPlaylist(
+        playlistId: String,
+        maxItems: Int = 150
+    ): Result<InnerTubePlaylistPage> = withContext(Dispatchers.IO) {
+        runCatching {
+            val firstPage = executeBrowse(
+                playlistId = playlistId,
+                browseId = "VL$playlistId",
+                continuation = null
+            )
+            val combined = mutableListOf<PlaylistEntry>()
+            val seen = mutableSetOf<String>()
+            firstPage.entries.forEach { if (seen.add(it.id)) combined.add(it) }
+
+            var nextToken = firstPage.continuationToken
+            var pages = 1
+            while (!nextToken.isNullOrBlank() && combined.size < maxItems && pages < 5) {
+                val page = executeBrowse(
+                    playlistId = playlistId,
+                    browseId = null,
+                    continuation = nextToken
+                )
+                val addedBefore = combined.size
+                page.entries.forEach { if (seen.add(it.id)) combined.add(it) }
+                nextToken = if (combined.size == addedBefore) null else page.continuationToken
+                pages++
+            }
+
+            if (combined.isEmpty()) {
+                throw IOException("La lista no devolvió elementos visibles en InnerTube.")
+            }
+
+            firstPage.copy(
+                entries = combined.take(maxItems),
+                continuationToken = nextToken
+            )
+        }
+    }
+
+    private fun executeBrowse(
+        playlistId: String,
+        browseId: String?,
+        continuation: String?
+    ): InnerTubePlaylistPage {
+        val visitorData = cache.getVisitorData()
+        val clientObj = JSONObject().apply {
+            put("clientName", "WEB")
+            put("clientVersion", WEB_CLIENT_VERSION)
+            put("hl", "es")
+            put("gl", "US")
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+        }
+        val payload = JSONObject().apply {
+            put("context", JSONObject().put("client", clientObj))
+            if (!browseId.isNullOrBlank()) put("browseId", browseId)
+            if (!continuation.isNullOrBlank()) put("continuation", continuation)
+        }
+        val request = Request.Builder()
+            .url(BROWSE_ENDPOINT)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Origin", "https://www.youtube.com")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("InnerTube browse HTTP ${response.code}")
+            }
+            val body = response.body?.string().orEmpty()
+            return InnerTubeParser.parsePlaylistBrowseResponse(playlistId, body)
+        }
+    }
+}

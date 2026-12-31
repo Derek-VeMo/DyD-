@@ -46,11 +46,13 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.model.EngineStatus
+import com.example.data.model.PrefetchState
 import com.example.ui.components.EmptyMediaState
 import com.example.ui.components.MediaTaskCard
 import com.example.ui.theme.CrimsonCore
 import com.example.ui.theme.ElevatedSlate
 import com.example.ui.theme.StatusError
+import com.example.ui.theme.StatusSuccess
 
 @Composable
 fun HomeScreen(
@@ -70,7 +72,8 @@ fun HomeScreen(
     onDeleteTask: (Long) -> Unit,
     onOpenTask: (DownloadTaskEntity) -> Unit,
     onShareTask: (DownloadTaskEntity) -> Unit,
-    liveProgressInfo: Map<Long, String> = emptyMap()
+    liveProgressInfo: Map<Long, String> = emptyMap(),
+    prefetchState: PrefetchState = PrefetchState.Idle
 ) {
     val clipboard = LocalClipboardManager.current
 
@@ -186,6 +189,51 @@ fun HomeScreen(
                             unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant
                         )
                     )
+
+                    when (prefetchState) {
+                        is PrefetchState.Loading -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.testTag("home_prefetch_loading")
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(12.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = CrimsonCore
+                                )
+                                Text(
+                                    text = stringResource(R.string.prefetch_loading),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        is PrefetchState.Ready -> {
+                            val label = if (prefetchState.usedNativeEngine && prefetchState.latencyMs > 0L) {
+                                stringResource(R.string.prefetch_ready_native_ms, prefetchState.latencyMs)
+                            } else if (prefetchState.usedNativeEngine) {
+                                stringResource(R.string.prefetch_ready_native)
+                            } else {
+                                stringResource(R.string.prefetch_ready_fallback)
+                            }
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusSuccess,
+                                modifier = Modifier.testTag("home_prefetch_ready")
+                            )
+                        }
+                        is PrefetchState.Fallback -> {
+                            Text(
+                                text = stringResource(R.string.prefetch_fallback_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("home_prefetch_fallback")
+                            )
+                        }
+                        PrefetchState.Idle -> Unit
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

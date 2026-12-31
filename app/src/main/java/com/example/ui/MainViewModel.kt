@@ -16,12 +16,16 @@ import com.example.data.model.ExtractionRulesStatus
 import com.example.data.model.LiveCaptureMode
 import com.example.data.model.MediaInfo
 import com.example.data.model.MediaKind
+import com.example.data.model.PrefetchState
 import com.example.data.model.RulesSource
 import com.example.data.model.UpdateInfo
 import com.example.data.model.UpdateState
 import com.example.data.remote.MediaRepository
 import com.example.data.remote.MediaUrlParser
 import com.example.data.updater.AppUpdater
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -84,6 +88,10 @@ class MainViewModel(
     private val _isUpdatingRules = MutableStateFlow(false)
     val isUpdatingRules: StateFlow<Boolean> = _isUpdatingRules.asStateFlow()
 
+    private val _prefetchState = MutableStateFlow<PrefetchState>(PrefetchState.Idle)
+    val prefetchState: StateFlow<PrefetchState> = _prefetchState.asStateFlow()
+
+    private var prefetchJob: Job? = null
     private var isSubmittingDownload = false
     private var isQuickExtracting = false
 
@@ -107,6 +115,45 @@ class MainViewModel(
 
     fun updateUrlInput(value: String) {
         _urlInput.value = value
+        schedulePrefetch(value, debounceMs = 400L)
+    }
+
+    private fun schedulePrefetch(rawText: String, debounceMs: Long) {
+        val candidate = MediaUrlParser.extractFirstUrl(rawText)
+        if (candidate == null || !MediaUrlParser.isYouTubeUrl(candidate) ||
+            MediaUrlParser.detectKind(candidate) == MediaKind.LIVE
+        ) {
+            prefetchJob?.cancel()
+            prefetchJob = null
+            _prefetchState.value = PrefetchState.Idle
+            return
+        }
+
+        val currentReady = _prefetchState.value as? PrefetchState.Ready
+        if (currentReady != null && currentReady.url == candidate) return
+        val currentLoading = _prefetchState.value as? PrefetchState.Loading
+        if (currentLoading != null && currentLoading.url == candidate) return
+
+        prefetchJob?.cancel()
+        prefetchJob = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            _prefetchState.value = PrefetchState.Loading(candidate)
+            try {
+                val res = repository.prefetchYouTubeInfo(candidate)
+                res.onSuccess { info ->
+                    _prefetchState.value = PrefetchState.Ready(
+                        url = candidate,
+                        mediaInfo = info,
+                        latencyMs = info.resolutionLatencyMs,
+                        usedNativeEngine = info.usedNativeEngine
+                    )
+                }.onFailure {
+                    _prefetchState.value = PrefetchState.Fallback(candidate)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            }
+        }
     }
 
     fun openQuickMp3Dialog() {
@@ -176,53 +223,96 @@ class MainViewModel(
 
     fun analyzeUrl(url: String, forceAudioMp3: Boolean) {
         if (_isAnalyzing.value) return
+        val normalized = url.trim()
         viewModelScope.launch {
-            _isAnalyzing.value = true
             val currentSettings = settingsDataStore.settingsFlow.first()
-            val result = repository.fetchMediaInfo(url)
+            val prefetched = (_prefetchState.value as? PrefetchState.Ready)
+                ?.takeIf { it.url == normalized }
+                ?.mediaInfo
+            if (prefetched != null) {
+                applyMediaInfoToSheet(prefetched, currentSettings, forceAudioMp3)
+                return@launch
+            }
+
+            // If an identical prefetch is already in-flight, wait for it instead of firing a duplicate call
+            val loadingSame = (_prefetchState.value as? PrefetchState.Loading)?.url == normalized
+            if (loadingSame && prefetchJob?.isActive == true) {
+                _isAnalyzing.value = true
+                prefetchJob?.join()
+                val joinedReady = (_prefetchState.value as? PrefetchState.Ready)
+                    ?.takeIf { it.url == normalized }
+                    ?.mediaInfo
+                if (joinedReady != null) {
+                    _isAnalyzing.value = false
+                    applyMediaInfoToSheet(joinedReady, currentSettings, forceAudioMp3)
+                    return@launch
+                }
+            } else {
+                prefetchJob?.cancel()
+                prefetchJob = null
+            }
+
+            _isAnalyzing.value = true
+            _prefetchState.value = PrefetchState.Loading(normalized)
+            val result = repository.fetchMediaInfo(normalized)
             _isAnalyzing.value = false
             result.onSuccess { info ->
-                val defaultSelectedPlaylist = info.playlistEntries
-                    .filter { it.availability == Availability.PUBLIC }
-                    .map { it.id }
-                    .toSet()
-                val preferredTrack = info.audioTracks.firstOrNull {
-                    it.languageCode.equals(currentSettings.preferredAudioLanguage, ignoreCase = true)
-                }?.id ?: info.audioTracks.firstOrNull()?.id ?: "orig"
-
-                val defaultAudioEnum = if (currentSettings.defaultAudioFormat == AudioCodecPreference.M4A) {
-                    DownloadFormat.AUDIO_M4A
-                } else {
-                    DownloadFormat.AUDIO_MP3
-                }
-                _downloadConfig.value = DownloadConfig(
-                    format = if (forceAudioMp3 || info.availableResolutions.isEmpty()) {
-                        defaultAudioEnum
-                    } else {
-                        DownloadFormat.VIDEO_HD
-                    },
-                    audioPreference = currentSettings.defaultAudioFormat,
-                    resolution = if (currentSettings.defaultResolution in info.availableResolutions) {
-                        currentSettings.defaultResolution
-                    } else {
-                        info.availableResolutions.firstOrNull { it == "720p" }
-                            ?: info.availableResolutions.lastOrNull() ?: "720p"
-                    },
-                    audioBitrateKbps = currentSettings.defaultAudioBitrateKbps,
-                    includeSubtitles = currentSettings.defaultSubtitlesEnabled &&
-                        !forceAudioMp3 &&
-                        info.availableResolutions.isNotEmpty(),
-                    subtitleLanguage = currentSettings.defaultSubtitleLanguage,
-                    embedSubtitles = true,
-                    audioTrackId = preferredTrack,
-                    liveCaptureMode = LiveCaptureMode.FROM_LIVE_EDGE,
-                    selectedPlaylistIds = defaultSelectedPlaylist
+                _prefetchState.value = PrefetchState.Ready(
+                    url = normalized,
+                    mediaInfo = info,
+                    latencyMs = info.resolutionLatencyMs,
+                    usedNativeEngine = info.usedNativeEngine
                 )
-                _activeMediaInfo.value = info
+                applyMediaInfoToSheet(info, currentSettings, forceAudioMp3)
             }.onFailure { err ->
+                _prefetchState.value = PrefetchState.Idle
                 emitMessage(err.localizedMessage ?: "No se pudo analizar el enlace.")
             }
         }
+    }
+
+    private fun applyMediaInfoToSheet(
+        info: MediaInfo,
+        currentSettings: AppSettings,
+        forceAudioMp3: Boolean
+    ) {
+        val defaultSelectedPlaylist = info.playlistEntries
+            .filter { it.availability == Availability.PUBLIC }
+            .map { it.id }
+            .toSet()
+        val preferredTrack = info.audioTracks.firstOrNull {
+            it.languageCode.equals(currentSettings.preferredAudioLanguage, ignoreCase = true)
+        }?.id ?: info.audioTracks.firstOrNull()?.id ?: "orig"
+
+        val defaultAudioEnum = if (currentSettings.defaultAudioFormat == AudioCodecPreference.M4A) {
+            DownloadFormat.AUDIO_M4A
+        } else {
+            DownloadFormat.AUDIO_MP3
+        }
+        _downloadConfig.value = DownloadConfig(
+            format = if (forceAudioMp3 || info.availableResolutions.isEmpty()) {
+                defaultAudioEnum
+            } else {
+                DownloadFormat.VIDEO_HD
+            },
+            audioPreference = currentSettings.defaultAudioFormat,
+            resolution = if (currentSettings.defaultResolution in info.availableResolutions) {
+                currentSettings.defaultResolution
+            } else {
+                info.availableResolutions.firstOrNull { it == "720p" }
+                    ?: info.availableResolutions.lastOrNull() ?: "720p"
+            },
+            audioBitrateKbps = currentSettings.defaultAudioBitrateKbps,
+            includeSubtitles = currentSettings.defaultSubtitlesEnabled &&
+                !forceAudioMp3 &&
+                info.availableResolutions.isNotEmpty(),
+            subtitleLanguage = currentSettings.defaultSubtitleLanguage,
+            embedSubtitles = true,
+            audioTrackId = preferredTrack,
+            liveCaptureMode = LiveCaptureMode.FROM_LIVE_EDGE,
+            selectedPlaylistIds = defaultSelectedPlaylist
+        )
+        _activeMediaInfo.value = info
     }
 
     fun quickExtractMp3(rawUrl: String) {

@@ -250,6 +250,28 @@ fun MediaTaskCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         StatusPill(status = status)
+                        val liveHint = liveStatusText?.takeIf { it.isNotBlank() } ?: task.progressText.orEmpty()
+                        val routeBadge = when {
+                            !isActive -> null
+                            liveHint.startsWith("Uniendo MP4", ignoreCase = true) -> "Uniendo MP4" to StatusSuccess
+                            liveHint.startsWith("Rápido nativo", ignoreCase = true) -> "Rápido nativo" to StatusSuccess
+                            liveHint.startsWith("Respaldo yt-dlp", ignoreCase = true) -> "Respaldo yt-dlp" to StatusWarning
+                            else -> null
+                        }
+                        if (routeBadge != null) {
+                            Surface(
+                                color = ElevatedSlate,
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = routeBadge.first,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = routeBadge.second,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                         if (!task.subtitleLanguage.isNullOrBlank()) {
                             Surface(
                                 color = ElevatedSlate,

@@ -20,6 +20,11 @@ interface DownloadTaskDao {
     )
     suspend fun getActiveTaskIds(): List<Long>
 
+    @Query(
+        "SELECT * FROM download_tasks WHERE status = 'QUEUED' AND id != :excludeTaskId ORDER BY createdAt ASC LIMIT :limit"
+    )
+    suspend fun getQueuedTasks(excludeTaskId: Long, limit: Int): List<DownloadTaskEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(task: DownloadTaskEntity): Long
 
