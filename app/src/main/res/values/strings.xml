@@ -11,6 +11,8 @@
     <string name="hero_badge">ESTUDIO HD • MP3 320K</string>
     <string name="hero_title">Descarga sin fricción.</string>
     <string name="hero_subtitle">Comparte desde YouTube o pega un enlace para elegir resolución, audio MP3, subtítulos o pista doblada.</string>
+    <string name="home_title">¿Qué quieres descargar?</string>
+    <string name="home_subtitle">Pega un enlace de YouTube para empezar. Puedes elegir calidad y formato después.</string>
     <string name="url_input_placeholder">Pega un enlace de YouTube, playlist o directo…</string>
     <string name="url_paste_action">Pegar</string>
     <string name="url_analyze_action">Analizar enlace</string>

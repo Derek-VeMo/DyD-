@@ -58,12 +58,52 @@ interface DownloadTaskDao {
         updatedAt: Long = System.currentTimeMillis()
     )
 
+    @Query(
+        "UPDATE download_tasks SET status = :status, progress = 100, localUri = :localUri, mimeType = :mimeType, fileName = :fileName, sizeBytes = :sizeBytes, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+    )
+    suspend fun markCompletedIfActive(
+        id: Long,
+        status: String,
+        localUri: String,
+        mimeType: String,
+        fileName: String,
+        sizeBytes: Long,
+        updatedAt: Long = System.currentTimeMillis()
+    ): Int
+
+    @Query(
+        "UPDATE download_tasks SET status = :status, progress = :progress, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+    )
+    suspend fun updateStateIfActive(
+        id: Long,
+        status: String,
+        progress: Int,
+        errorMessage: String? = null,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
     @Query("UPDATE download_tasks SET remoteJobId = :jobId, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateRemoteJobId(
         id: Long,
         jobId: String,
         updatedAt: Long = System.currentTimeMillis()
     )
+
+    @Query(
+        "UPDATE download_tasks SET status = 'CANCELLED', progress = 0, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+    )
+    suspend fun updateCancelledIfActive(
+        id: Long,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        "UPDATE download_tasks SET status = 'QUEUED', progress = 0, errorMessage = NULL, localUri = NULL, mimeType = NULL, fileName = NULL, sizeBytes = 0, updatedAt = :updatedAt WHERE id = :id AND status = 'CANCELLED'"
+    )
+    suspend fun resetCancelledForRetry(
+        id: Long,
+        updatedAt: Long = System.currentTimeMillis()
+    ): Int
 
     @Query("DELETE FROM download_tasks WHERE id = :id")
     suspend fun deleteById(id: Long)

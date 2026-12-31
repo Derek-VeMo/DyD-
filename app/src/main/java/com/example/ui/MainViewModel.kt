@@ -73,6 +73,9 @@ class MainViewModel(
     private val _isUpdatingEngine = MutableStateFlow(false)
     val isUpdatingEngine: StateFlow<Boolean> = _isUpdatingEngine.asStateFlow()
 
+    private var isSubmittingDownload = false
+    private var isQuickExtracting = false
+
     private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
 
@@ -174,42 +177,48 @@ class MainViewModel(
     }
 
     fun quickExtractMp3(rawUrl: String) {
+        if (isQuickExtracting) return
         val extracted = YouTubeUrlParser.extractFirstUrl(rawUrl)
         if (extracted == null) {
             emitMessage("Ingresa una URL válida de YouTube para extraer MP3.")
             return
         }
+        isQuickExtracting = true
         _showQuickMp3Dialog.value = false
         _urlInput.value = extracted
         viewModelScope.launch {
-            _isAnalyzing.value = true
-            val currentSettings = settingsDataStore.settingsFlow.first()
-            val info = repository.fetchMediaInfo(extracted, currentSettings).getOrNull()
-            _isAnalyzing.value = false
-            if (info == null) {
-                emitMessage("No se pudo obtener la información del video.")
-                return@launch
+            try {
+                _isAnalyzing.value = true
+                val currentSettings = settingsDataStore.settingsFlow.first()
+                val info = repository.fetchMediaInfo(extracted, currentSettings).getOrNull()
+                _isAnalyzing.value = false
+                if (info == null) {
+                    emitMessage("No se pudo obtener la información del video.")
+                    return@launch
+                }
+                if (info.availability == Availability.MEMBERS_ONLY) {
+                    _activeMediaInfo.value = info
+                    emitMessage("Video exclusivo para miembros: requiere cuenta autenticada en YouTube.")
+                    return@launch
+                }
+                val task = DownloadTaskEntity(
+                    sourceUrl = info.url,
+                    title = info.title,
+                    channel = info.channel,
+                    thumbnailUrl = info.thumbnailUrl,
+                    mediaKind = info.kind.name,
+                    format = DownloadFormat.AUDIO_MP3.name,
+                    qualityLabel = "${currentSettings.defaultAudioBitrateKbps} kbps",
+                    audioTrackLabel = "Audio original",
+                    status = DownloadStatus.QUEUED.name
+                )
+                val id = repository.enqueueTask(task)
+                _selectedTab.value = AppTab.QUEUE
+                emitMessage("Extrayendo MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) en tu teléfono.")
+                launch { repository.processDownloadJob(id, currentSettings) }
+            } finally {
+                isQuickExtracting = false
             }
-            if (info.availability == Availability.MEMBERS_ONLY) {
-                _activeMediaInfo.value = info
-                emitMessage("Video exclusivo para miembros: requiere cuenta autenticada en YouTube.")
-                return@launch
-            }
-            val task = DownloadTaskEntity(
-                sourceUrl = info.url,
-                title = info.title,
-                channel = info.channel,
-                thumbnailUrl = info.thumbnailUrl,
-                mediaKind = info.kind.name,
-                format = DownloadFormat.AUDIO_MP3.name,
-                qualityLabel = "${currentSettings.defaultAudioBitrateKbps} kbps",
-                audioTrackLabel = "Audio original",
-                status = DownloadStatus.QUEUED.name
-            )
-            val id = repository.enqueueTask(task)
-            _selectedTab.value = AppTab.QUEUE
-            emitMessage("Extrayendo MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) en tu teléfono.")
-            launch { repository.processDownloadJob(id, currentSettings) }
         }
     }
 
@@ -222,87 +231,103 @@ class MainViewModel(
     }
 
     fun submitConfiguredDownload() {
+        if (isSubmittingDownload) return
         val info = _activeMediaInfo.value ?: return
         val config = _downloadConfig.value
         if (info.availability == Availability.MEMBERS_ONLY) {
             emitMessage("No es posible descargar contenido solo para miembros sin autenticación.")
             return
         }
+        isSubmittingDownload = true
 
         viewModelScope.launch {
-            val currentSettings = settingsDataStore.settingsFlow.first()
-            val trackLabel = info.audioTracks.firstOrNull { it.id == config.audioTrackId }?.languageCode
-                ?.takeUnless { it == "orig" } ?: "Audio original"
-            val qualityLabel = if (config.format == DownloadFormat.AUDIO_MP3) {
-                "${config.audioBitrateKbps} kbps"
-            } else {
-                config.resolution
-            }
-            val subLang = if (config.includeSubtitles && config.format == DownloadFormat.VIDEO_HD) {
-                config.subtitleLanguage
-            } else {
-                null
-            }
-            val liveLabel = if (info.kind == MediaKind.LIVE) {
-                if (config.liveCaptureMode == LiveCaptureMode.FROM_START_DVR) "DVR" else "EDGE"
-            } else {
-                null
-            }
+            try {
+                val currentSettings = settingsDataStore.settingsFlow.first()
+                val trackLabel = info.audioTracks.firstOrNull { it.id == config.audioTrackId }?.languageCode
+                    ?.takeUnless { it == "orig" } ?: "Audio original"
+                val qualityLabel = if (config.format == DownloadFormat.AUDIO_MP3) {
+                    "${config.audioBitrateKbps} kbps"
+                } else {
+                    config.resolution
+                }
+                val subLang = if (config.includeSubtitles && config.format == DownloadFormat.VIDEO_HD) {
+                    config.subtitleLanguage
+                } else {
+                    null
+                }
+                val liveLabel = if (info.kind == MediaKind.LIVE) {
+                    if (config.liveCaptureMode == LiveCaptureMode.FROM_START_DVR) "DVR" else "EDGE"
+                } else {
+                    null
+                }
 
-            if (info.kind == MediaKind.PLAYLIST && info.playlistEntries.isNotEmpty()) {
-                val selected = info.playlistEntries.filter {
-                    it.id in config.selectedPlaylistIds && it.availability == Availability.PUBLIC
-                }
-                if (selected.isEmpty()) {
-                    emitMessage("Selecciona al menos un video público de la lista.")
-                    return@launch
-                }
-                val skippedMembers = info.playlistEntries.count { it.availability == Availability.MEMBERS_ONLY }
-                val entities = selected.map { entry ->
+                if (info.kind == MediaKind.PLAYLIST && info.playlistEntries.isNotEmpty()) {
+                    val selected = info.playlistEntries.filter {
+                        it.id in config.selectedPlaylistIds && it.availability == Availability.PUBLIC
+                    }
+                    if (selected.isEmpty()) {
+                        emitMessage("Selecciona al menos un video público de la lista.")
+                        return@launch
+                    }
+                    val skippedMembers = info.playlistEntries.count { it.availability == Availability.MEMBERS_ONLY }
+                    val entities = selected.map { entry ->
+                        DownloadTaskEntity(
+                            sourceUrl = entry.url,
+                            title = entry.title,
+                            channel = entry.channel,
+                            thumbnailUrl = entry.thumbnailUrl,
+                            mediaKind = MediaKind.PLAYLIST.name,
+                            format = config.format.name,
+                            qualityLabel = qualityLabel,
+                            subtitleLanguage = subLang,
+                            embedSubtitles = config.embedSubtitles,
+                            audioTrackLabel = trackLabel,
+                            status = DownloadStatus.QUEUED.name
+                        )
+                    }
+                    val ids = repository.enqueueTasks(entities)
+                    _activeMediaInfo.value = null
+                    _selectedTab.value = AppTab.QUEUE
+                    val skipNote = if (skippedMembers > 0) " ($skippedMembers solo miembros omitidos)" else ""
+                    emitMessage("${ids.size} elementos encolados$skipNote.")
+                    ids.forEach { taskId ->
+                        launch { repository.processDownloadJob(taskId, currentSettings) }
+                    }
+                } else {
                     DownloadTaskEntity(
-                        sourceUrl = entry.url,
-                        title = entry.title,
-                        channel = entry.channel,
-                        thumbnailUrl = entry.thumbnailUrl,
-                        mediaKind = MediaKind.PLAYLIST.name,
+                        sourceUrl = info.url,
+                        title = info.title,
+                        channel = info.channel,
+                        thumbnailUrl = info.thumbnailUrl,
+                        mediaKind = info.kind.name,
                         format = config.format.name,
                         qualityLabel = qualityLabel,
                         subtitleLanguage = subLang,
                         embedSubtitles = config.embedSubtitles,
                         audioTrackLabel = trackLabel,
+                        liveModeLabel = liveLabel,
                         status = DownloadStatus.QUEUED.name
-                    )
+                    ).let { task ->
+                        val id = repository.enqueueTask(task)
+                        _activeMediaInfo.value = null
+                        _selectedTab.value = AppTab.QUEUE
+                        emitMessage("Descarga iniciada en tu teléfono.")
+                        launch { repository.processDownloadJob(id, currentSettings) }
+                    }
                 }
-                val ids = repository.enqueueTasks(entities)
-                _activeMediaInfo.value = null
-                _selectedTab.value = AppTab.QUEUE
-                val skipNote = if (skippedMembers > 0) " ($skippedMembers solo miembros omitidos)" else ""
-                emitMessage("${ids.size} elementos encolados$skipNote.")
-                ids.forEach { taskId ->
-                    launch { repository.processDownloadJob(taskId, currentSettings) }
-                }
-            } else {
-                val task = DownloadTaskEntity(
-                    sourceUrl = info.url,
-                    title = info.title,
-                    channel = info.channel,
-                    thumbnailUrl = info.thumbnailUrl,
-                    mediaKind = info.kind.name,
-                    format = config.format.name,
-                    qualityLabel = qualityLabel,
-                    subtitleLanguage = subLang,
-                    embedSubtitles = config.embedSubtitles,
-                    audioTrackLabel = trackLabel,
-                    liveModeLabel = liveLabel,
-                    status = DownloadStatus.QUEUED.name
-                )
-                val id = repository.enqueueTask(task)
-                _activeMediaInfo.value = null
-                _selectedTab.value = AppTab.QUEUE
-                emitMessage("Descarga iniciada en tu teléfono.")
-                launch { repository.processDownloadJob(id, currentSettings) }
+            } finally {
+                isSubmittingDownload = false
             }
         }
+    }
+
+    fun shutdownDownloads() {
+        repository.shutdownDownloads()
+    }
+
+    override fun onCleared() {
+        repository.shutdownDownloads()
+        super.onCleared()
     }
 
     fun cancelTask(taskId: Long) {
@@ -312,8 +337,9 @@ class MainViewModel(
     fun retryTask(taskId: Long) {
         viewModelScope.launch {
             val currentSettings = settingsDataStore.settingsFlow.first()
-            repository.resetForRetry(taskId)
-            repository.processDownloadJob(taskId, currentSettings)
+            if (repository.resetForRetry(taskId)) {
+                repository.processDownloadJob(taskId, currentSettings)
+            }
         }
     }
 

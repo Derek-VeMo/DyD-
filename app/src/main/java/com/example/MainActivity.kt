@@ -126,6 +126,13 @@ class MainActivity : ComponentActivity() {
         viewModel.onAppResumed()
     }
 
+    override fun onDestroy() {
+        if (isFinishing) {
+            viewModel.shutdownDownloads()
+        }
+        super.onDestroy()
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -318,7 +325,6 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                             AppTab.HOME -> HomeScreen(
                                 urlInput = urlInput,
                                 isAnalyzing = isAnalyzing,
-                                settings = settings,
                                 engineStatus = engineStatus,
                                 recentTasks = tasks,
                                 onUrlChange = viewModel::updateUrlInput,

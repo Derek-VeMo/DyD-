@@ -47,6 +47,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -57,8 +58,9 @@ class MediaRepository(
 ) {
     private val initMutex = Mutex()
     private val updateMutex = Mutex()
-    private val downloadSemaphore = Semaphore(1)
+    private val downloadSemaphore = Semaphore(2)
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeTaskIds = ConcurrentHashMap.newKeySet<Long>()
 
     private val autoUpdatedThisSession = AtomicBoolean(false)
 
@@ -289,20 +291,29 @@ class MediaRepository(
 
     suspend fun enqueueTasks(tasks: List<DownloadTaskEntity>): List<Long> = taskDao.insertAll(tasks)
 
-    suspend fun processDownloadJob(taskId: Long, settings: AppSettings) = withContext(Dispatchers.IO) {
+    suspend fun processDownloadJob(taskId: Long, settings: AppSettings) {
+        if (!activeTaskIds.add(taskId)) return
+        try {
+            processDownloadJobLocked(taskId, settings)
+        } finally {
+            activeTaskIds.remove(taskId)
+        }
+    }
+
+    private suspend fun processDownloadJobLocked(taskId: Long, settings: AppSettings) = withContext(Dispatchers.IO) {
         downloadSemaphore.withPermit {
         val task = taskDao.getById(taskId) ?: return@withContext
         if (task.parsedStatus == DownloadStatus.MEMBERS_ONLY || task.parsedStatus == DownloadStatus.CANCELLED) {
             return@withContext
         }
 
-        taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 2, null)
+        taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 2, null)
 
         val ready = ensureEngineReady()
         if (!ready) {
             val err = (_engineStatus.value as? EngineStatus.Error)?.message
                 ?: "No se pudo inicializar el motor integrado."
-            taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, err)
+            taskDao.updateStateIfActive(taskId, DownloadStatus.FAILED.name, 0, err)
             return@withContext
         }
 
@@ -375,8 +386,7 @@ class MediaRepository(
                 return@withContext
             }
 
-            // Clean partial files between retries
-            workDir.listFiles()?.forEach { it.delete() }
+            // Keep partial files so yt-dlp can resume interrupted fragments.
 
             val useAria2cForAttempt = !disableAria2c && strategy.allowAria2c
             val request = buildDownloadRequest(
@@ -394,7 +404,7 @@ class MediaRepository(
 
             var lastSavedProgress = -1
             try {
-                taskDao.updateState(
+                taskDao.updateStateIfActive(
                     taskId,
                     DownloadStatus.DOWNLOADING.name,
                     if (index == 0) 5 else 8,
@@ -469,7 +479,7 @@ class MediaRepository(
 
                 if (isStrictMembersOnlyError(msg)) {
                     workDir.deleteRecursively()
-                    taskDao.updateState(
+                    taskDao.updateStateIfActive(
                         taskId,
                         DownloadStatus.MEMBERS_ONLY.name,
                         0,
@@ -480,7 +490,7 @@ class MediaRepository(
 
                 if (isPrivateOrUnavailableError(msg)) {
                     workDir.deleteRecursively()
-                    taskDao.updateState(
+                    taskDao.updateStateIfActive(
                         taskId,
                         DownloadStatus.FAILED.name,
                         0,
@@ -498,7 +508,7 @@ class MediaRepository(
                         disableRemoteComponents = true
                     }
                     if (autoUpdatedThisSession.compareAndSet(false, true)) {
-                        taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 4, null)
+                        taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 4, null)
                         val updateResult = updateEngineBinary(forceNightly = true)
                         if (updateResult.isFailure) {
                             autoUpdatedThisSession.set(false)
@@ -530,7 +540,7 @@ class MediaRepository(
                         }
                     }
                     if (autoUpdatedThisSession.compareAndSet(false, true)) {
-                        taskDao.updateState(taskId, DownloadStatus.ANALYZING.name, 4, null)
+                        taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 4, null)
                         val updateResult = updateEngineBinary(forceNightly = true)
                         if (updateResult.isFailure) {
                             autoUpdatedThisSession.set(false)
@@ -555,7 +565,7 @@ class MediaRepository(
                 "No se pudo resolver la verificación de YouTube. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
             else -> (lastError ?: "No se pudo completar la descarga.").take(220)
         }
-        taskDao.updateState(taskId, DownloadStatus.FAILED.name, 0, finalMsg)
+        taskDao.updateStateIfActive(taskId, DownloadStatus.FAILED.name, 0, finalMsg)
         }
     }
 
@@ -675,7 +685,7 @@ class MediaRepository(
         val fileSize = sourceFile.length()
         val savedUri = writeFileToStorage(sourceFile, fileName, mimeType)
 
-        taskDao.markCompleted(
+        val completed = taskDao.markCompletedIfActive(
             id = taskId,
             status = DownloadStatus.COMPLETED.name,
             localUri = savedUri.toString(),
@@ -683,6 +693,10 @@ class MediaRepository(
             fileName = fileName,
             sizeBytes = fileSize
         )
+        if (completed == 0) {
+            runCatching { context.contentResolver.delete(savedUri, null, null) }
+            runCatching { if (savedUri.scheme == "file") File(savedUri.path.orEmpty()).delete() }
+        }
     }
 
     private fun writeFileToStorage(
@@ -702,7 +716,7 @@ class MediaRepository(
                 ?: throw IllegalStateException("No se pudo crear el archivo en Descargas/PulsoMedia")
             try {
                 resolver.openOutputStream(savedUri)?.use { out ->
-                    FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 64 * 1024) }
+                    FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 256 * 1024) }
                 } ?: throw IllegalStateException("No se pudo escribir el archivo en Descargas")
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
@@ -736,19 +750,33 @@ class MediaRepository(
     suspend fun cancelTask(taskId: Long) {
         val task = taskDao.getById(taskId)
         val processId = task?.remoteJobId ?: "pulso_task_$taskId"
+        taskDao.updateCancelledIfActive(taskId)
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
-        taskDao.updateState(taskId, DownloadStatus.CANCELLED.name, 0, null)
     }
 
     suspend fun deleteTask(taskId: Long) {
         val task = taskDao.getById(taskId)
         val processId = task?.remoteJobId ?: "pulso_task_$taskId"
+        taskDao.updateCancelledIfActive(taskId)
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
         taskDao.deleteById(taskId)
     }
 
-    suspend fun resetForRetry(taskId: Long) {
-        taskDao.updateState(taskId, DownloadStatus.QUEUED.name, 0, null)
+    fun shutdownDownloads() {
+        repoScope.launch {
+            val taskIds = activeTaskIds.toList()
+            taskIds.forEach { taskId ->
+                val task = taskDao.getById(taskId)
+                val processId = task?.remoteJobId ?: "pulso_task_$taskId"
+                taskDao.updateCancelledIfActive(taskId)
+                runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+            }
+        }
+    }
+
+    suspend fun resetForRetry(taskId: Long): Boolean {
+        if (activeTaskIds.contains(taskId)) return false
+        return taskDao.resetCancelledForRetry(taskId) > 0
     }
 
     private fun isHttp403Error(message: String): Boolean {
