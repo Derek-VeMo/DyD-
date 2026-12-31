@@ -22,7 +22,10 @@ internal class FifoDownloadScheduler<K : Any, V>(
         ) : Command<K, V>
         data class SetConcurrency<K, V>(val limit: Int) : Command<K, V>
         data class Finished<K, V>(val key: K) : Command<K, V>
-        data class Stop<K, V>(val completed: CompletableDeferred<Set<K>>) : Command<K, V>
+        data class Stop<K, V>(
+            val scheduled: Set<K>,
+            val completed: CompletableDeferred<Set<K>>
+        ) : Command<K, V>
         class Resume<K, V> : Command<K, V>
     }
 
@@ -73,11 +76,10 @@ internal class FifoDownloadScheduler<K : Any, V>(
                         scheduledKeys.remove(command.key)
                     }
                     is Command.Stop -> {
-                        val scheduled = scheduledKeys.toSet()
                         isStopped = true
                         pending.forEach { scheduledKeys.remove(it.key) }
                         pending.clear()
-                        command.completed.complete(scheduled)
+                        command.completed.complete(command.scheduled)
                     }
                     is Command.Resume -> isStopped = false
                 }
@@ -123,7 +125,7 @@ internal class FifoDownloadScheduler<K : Any, V>(
         stopped = true
         val completed = CompletableDeferred<Set<K>>()
         stopCompletion = completed
-        if (commands.trySend(Command.Stop(completed)).isFailure) {
+        if (commands.trySend(Command.Stop(scheduledKeys.toSet(), completed)).isFailure) {
             completed.complete(emptySet())
         }
         return completed
