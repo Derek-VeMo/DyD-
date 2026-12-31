@@ -202,7 +202,7 @@ fun SettingsScreen(
                 }
 
                 Text(
-                    text = "Si YouTube muestra error 403, pulsa Actualizar yt-dlp para descargar la última versión del extractor directamente en tu teléfono.",
+                    text = "Si un sitio devuelve error 403, pulsa Actualizar yt-dlp para descargar la última versión del extractor directamente en tu teléfono.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

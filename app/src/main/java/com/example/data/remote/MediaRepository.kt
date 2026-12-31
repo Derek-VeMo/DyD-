@@ -13,7 +13,6 @@ import android.webkit.MimeTypeMap
 import com.example.data.local.DownloadTaskDao
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.model.AppSettings
-import com.example.data.model.AudioTrackOption
 import com.example.data.model.Availability
 import com.example.data.model.DownloadFormat
 import com.example.data.model.DownloadStatus
@@ -21,9 +20,6 @@ import com.example.data.model.EngineStatus
 import com.example.data.model.MediaInfo
 import com.example.data.model.MediaKind
 import com.example.data.model.PlaylistEntry
-import com.example.data.model.SubtitleOption
-import com.squareup.moshi.Moshi
-import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -45,17 +41,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.json.JSONObject
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MediaRepository(
@@ -119,17 +111,6 @@ class MediaRepository(
 
     private val _engineStatus = MutableStateFlow<EngineStatus>(EngineStatus.Initializing)
     val engineStatus: StateFlow<EngineStatus> = _engineStatus.asStateFlow()
-
-    val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
-
-    private val moshi: Moshi = Moshi.Builder()
-        .addLast(KotlinJsonAdapterFactory())
-        .build()
-
-    private val oEmbedAdapter = moshi.adapter(OEmbedResponse::class.java)
 
     val tasksFlow: Flow<List<DownloadTaskEntity>> = taskDao.observeAll()
 
@@ -225,59 +206,86 @@ class MediaRepository(
         }
     }
 
-    suspend fun fetchMediaInfo(url: String, settings: AppSettings): Result<MediaInfo> = withContext(Dispatchers.IO) {
+    suspend fun fetchMediaInfo(url: String): Result<MediaInfo> = withContext(Dispatchers.IO) {
         val normalizedUrl = url.trim()
-        if (!YouTubeUrlParser.isValidYouTubeUrl(normalizedUrl)) {
-            return@withContext Result.failure(IllegalArgumentException("URL de YouTube no válida"))
+        if (!MediaUrlParser.isValidMediaUrl(normalizedUrl)) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Pega un enlace HTTP o HTTPS de un sitio compatible.")
+            )
         }
 
-        val detectedKind = YouTubeUrlParser.detectKind(normalizedUrl)
+        if (!ensureEngineReady()) {
+            val message = (_engineStatus.value as? EngineStatus.Error)?.message
+                ?: "No se pudo inicializar el extractor local."
+            return@withContext Result.failure(IllegalStateException(message))
+        }
 
-        // Playlists need yt-dlp --flat-playlist to enumerate items
-        if (detectedKind == MediaKind.PLAYLIST) {
-            val ready = ensureEngineReady()
-            if (ready) {
-                val playlistInfo = runCatching { extractPlaylistFast(normalizedUrl) }.getOrNull()
-                if (playlistInfo != null) return@withContext Result.success(playlistInfo)
+        val detectedKind = MediaUrlParser.detectKind(normalizedUrl)
+        try {
+            val mediaInfo = if (detectedKind == MediaKind.PLAYLIST) {
+                extractPlaylistFast(normalizedUrl)
+            } else {
+                extractVideoInfoFast(normalizedUrl, detectedKind)
+            }
+            Result.success(mediaInfo)
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            val message = err.localizedMessage ?: err.message.orEmpty()
+            when {
+                isStrictMembersOnlyError(message) -> Result.success(
+                    membersOnlyMediaInfo(normalizedUrl, detectedKind)
+                )
+                DownloadNetworkDiagnostics.isDnsResolutionError(message) -> Result.failure(
+                    IllegalStateException(DownloadNetworkDiagnostics.message(hasValidatedInternet()), err)
+                )
+                isPrivateOrUnavailableError(message) -> Result.failure(
+                    IllegalStateException("Este video es privado o no está disponible.", err)
+                )
+                isUnsupportedUrlError(message) -> Result.failure(
+                    IllegalArgumentException("Este sitio todavía no es compatible con el extractor integrado.", err)
+                )
+                isJsChallengeError(message) -> Result.failure(
+                    IllegalStateException(
+                        "El sitio no pudo verificar el reproductor. Actualiza yt-dlp desde Ajustes e inténtalo de nuevo.",
+                        err
+                    )
+                )
+                else -> Result.failure(err)
             }
         }
+    }
 
-        // Instant lookup (~250ms) via YouTube oEmbed for videos and lives so the sheet opens immediately
-        val oEmbed = fetchOEmbedPreview(normalizedUrl)
-        val fallbackTitle = when {
-            oEmbed?.title?.isNotBlank() == true -> oEmbed.title
-            detectedKind == MediaKind.PLAYLIST -> "Lista de reproducción de YouTube"
-            detectedKind == MediaKind.LIVE -> "Transmisión en vivo de YouTube"
-            else -> "Video de YouTube"
+    private fun extractVideoInfoFast(url: String, detectedKind: MediaKind): MediaInfo {
+        val request = YoutubeDLRequest(url).apply {
+            addOption("--dump-single-json")
+            addOption("--no-playlist")
+            addOption("--no-warnings")
+            addOption("--skip-download")
+            addOption("--socket-timeout", "12")
+            addOption("--retries", "1")
+            findQuickJsBinaryPath()?.let { addOption("--js-runtimes", "quickjs:$it") }
+            if (MediaUrlParser.isYouTubeUrl(url)) {
+                addOption("--extractor-args", "youtube:player_client=android,web")
+            }
         }
-        val fallbackChannel = oEmbed?.author_name?.takeIf { it.isNotBlank() } ?: "YouTube"
-        val fallbackThumb = oEmbed?.thumbnail_url?.takeIf { it.isNotBlank() }
-            ?: YouTubeUrlParser.thumbnailUrlForVideo(normalizedUrl)
+        val response = YoutubeDL.getInstance().execute(request)
+        return YtDlpMediaInfoParser.parse(url, response.out.trim(), detectedKind)
+    }
 
-        Result.success(
-            MediaInfo(
-                url = normalizedUrl,
-                title = fallbackTitle,
-                channel = fallbackChannel,
-                thumbnailUrl = fallbackThumb,
-                durationLabel = when (detectedKind) {
-                    MediaKind.LIVE -> "EN VIVO"
-                    MediaKind.PLAYLIST -> "LISTA"
-                    MediaKind.VIDEO -> "HD / MP3"
-                },
-                kind = detectedKind,
-                availability = Availability.PUBLIC,
-                isPreviewOnly = false,
-                availableResolutions = MediaInfo.DEFAULT_RESOLUTIONS,
-                availableBitrates = MediaInfo.DEFAULT_BITRATES,
-                audioTracks = listOf(
-                    AudioTrackOption("orig", "Audio original", "orig", isOriginal = true),
-                    AudioTrackOption("es", "Español (si está disponible)", "es"),
-                    AudioTrackOption("en", "Inglés (si está disponible)", "en"),
-                    AudioTrackOption("pt", "Portugués (si está disponible)", "pt")
-                ),
-                subtitles = MediaInfo.DEFAULT_SUBTITLES
-            )
+    private fun membersOnlyMediaInfo(url: String, kind: MediaKind): MediaInfo {
+        return MediaInfo(
+            url = url,
+            title = "Contenido solo para miembros",
+            channel = Uri.parse(url).host ?: "Fuente de video",
+            thumbnailUrl = MediaUrlParser.thumbnailUrlForVideo(url),
+            durationLabel = if (kind == MediaKind.LIVE) "EN VIVO" else "--:--",
+            kind = kind,
+            availability = Availability.MEMBERS_ONLY,
+            isPreviewOnly = true,
+            availableResolutions = emptyList(),
+            audioTracks = emptyList(),
+            subtitles = emptyList(),
+            membersOnlyReason = "La plataforma requiere una cuenta o membresía autorizada para acceder a este contenido."
         )
     }
 
@@ -288,7 +296,10 @@ class MediaRepository(
             addOption("--no-warnings")
             addOption("--skip-download")
             addOption("--socket-timeout", "12")
-            addOption("--extractor-args", "youtube:player_client=android")
+            addOption("--retries", "1")
+            if (MediaUrlParser.isYouTubeUrl(url)) {
+                addOption("--extractor-args", "youtube:player_client=android,web")
+            }
         }
 
         val response = YoutubeDL.getInstance().execute(request)
@@ -300,11 +311,13 @@ class MediaRepository(
             for (i in 0 until limit) {
                 val item = entriesArray.optJSONObject(i) ?: continue
                 val id = item.optString("id").ifBlank { "item_$i" }
-                val rawItemUrl = item.optString("url")
+                val rawItemUrl = item.optString("webpage_url").ifBlank { item.optString("url") }
                 val itemUrl = if (rawItemUrl.startsWith("http")) {
                     rawItemUrl
-                } else {
+                } else if (MediaUrlParser.isYouTubeUrl(url)) {
                     "https://www.youtube.com/watch?v=$id"
+                } else {
+                    continue
                 }
                 val availRaw = item.optString("availability").lowercase(Locale.ROOT)
                 val availability = if (availRaw == "subscriber_only" || availRaw == "premium_only") {
@@ -332,6 +345,10 @@ class MediaRepository(
             }
         }
 
+        if (entries.isEmpty()) {
+            throw IllegalStateException("No se encontraron videos descargables en esta lista.")
+        }
+
         return MediaInfo(
             url = url,
             title = json.optString("title").ifBlank { "Lista de reproducción" },
@@ -349,20 +366,6 @@ class MediaRepository(
             subtitles = MediaInfo.DEFAULT_SUBTITLES,
             playlistEntries = entries
         )
-    }
-
-    private fun fetchOEmbedPreview(youtubeUrl: String): OEmbedResponse? {
-        return runCatching {
-            val encoded = URLEncoder.encode(youtubeUrl, "UTF-8")
-            val req = Request.Builder()
-                .url("https://www.youtube.com/oembed?url=$encoded&format=json")
-                .get()
-                .build()
-            okHttpClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return@use null
-                oEmbedAdapter.fromJson(res.body?.string().orEmpty())
-            }
-        }.getOrNull()
     }
 
     suspend fun enqueueTask(task: DownloadTaskEntity): Long = taskDao.insert(task)
@@ -444,7 +447,7 @@ class MediaRepository(
         var dnsRetryCount = 0
 
         // Start without remote EJS downloads; enable them only if the first client hits a JS challenge.
-        val strategies = listOf(
+        val youtubeStrategies = listOf(
             DownloadStrategy(
                 extractorArgs = null,
                 useQuickJs = true,
@@ -476,6 +479,31 @@ class MediaRepository(
                 forceMp4Merge = false
             )
         )
+        val genericSiteStrategies = listOf(
+            DownloadStrategy(
+                extractorArgs = null,
+                useQuickJs = true,
+                allowUnconstrainedFormat = false,
+                forceMp4Merge = false
+            ),
+            DownloadStrategy(
+                extractorArgs = null,
+                useQuickJs = true,
+                allowUnconstrainedFormat = true,
+                forceMp4Merge = false
+            ),
+            DownloadStrategy(
+                extractorArgs = null,
+                useQuickJs = false,
+                allowUnconstrainedFormat = true,
+                forceMp4Merge = false
+            )
+        )
+        val strategies = if (MediaUrlParser.isYouTubeUrl(task.sourceUrl)) {
+            youtubeStrategies
+        } else {
+            genericSiteStrategies
+        }
 
         var lastError: String? = null
 
@@ -937,6 +965,13 @@ class MediaRepository(
         val lowered = message.lowercase(Locale.ROOT)
         return lowered.contains("no such option") ||
             lowered.contains("unrecognized arguments")
+    }
+
+    private fun isUnsupportedUrlError(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("unsupported url") ||
+            lowered.contains("no suitable extractor") ||
+            lowered.contains("no matching extractor")
     }
 
     private fun isAria2cError(message: String): Boolean {

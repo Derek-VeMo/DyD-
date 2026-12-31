@@ -3,11 +3,11 @@ package com.example.data.remote
 import android.net.Uri
 import com.example.data.model.MediaKind
 
-object YouTubeUrlParser {
+object MediaUrlParser {
 
     private val URL_REGEX = Regex("""https?://[^\s<>"]+""")
 
-    private val ALLOWED_HOSTS = setOf(
+    private val YOUTUBE_HOSTS = setOf(
         "youtube.com",
         "www.youtube.com",
         "m.youtube.com",
@@ -21,18 +21,26 @@ object YouTubeUrlParser {
         val matches = URL_REGEX.findAll(rawText.trim())
         for (match in matches) {
             val candidate = match.value.trimEnd('.', ',', ';', ')', ']')
-            if (isValidYouTubeUrl(candidate)) return candidate
+            if (isValidMediaUrl(candidate)) return candidate
         }
         val trimmed = rawText.trim()
-        return trimmed.takeIf { isValidYouTubeUrl(it) }
+        return trimmed.takeIf { isValidMediaUrl(it) }
     }
 
-    fun isValidYouTubeUrl(url: String): Boolean {
+    fun isValidMediaUrl(url: String): Boolean {
         val uri = runCatching { Uri.parse(url.trim()) }.getOrNull() ?: return false
         val scheme = uri.scheme?.lowercase() ?: return false
         if (scheme != "https" && scheme != "http") return false
         val host = uri.host?.lowercase() ?: return false
-        return host in ALLOWED_HOSTS
+        return host.isNotBlank() &&
+            host != "localhost" &&
+            !host.endsWith(".localhost") &&
+            !host.endsWith(".local")
+    }
+
+    fun isYouTubeUrl(url: String): Boolean {
+        val host = runCatching { Uri.parse(url.trim()).host?.lowercase() }.getOrNull()
+        return host != null && host in YOUTUBE_HOSTS
     }
 
     fun detectKind(url: String): MediaKind {
@@ -62,6 +70,7 @@ object YouTubeUrlParser {
     }
 
     fun thumbnailUrlForVideo(url: String): String? {
+        if (!isYouTubeUrl(url)) return null
         val id = extractVideoId(url) ?: return null
         return "https://i.ytimg.com/vi/$id/hqdefault.jpg"
     }

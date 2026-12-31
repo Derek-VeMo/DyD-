@@ -93,6 +93,7 @@ fun DownloadConfigSheet(
     val isMembersOnly = mediaInfo.availability == Availability.MEMBERS_ONLY
     val isPlaylist = mediaInfo.kind == MediaKind.PLAYLIST && mediaInfo.playlistEntries.isNotEmpty()
     val isLive = mediaInfo.kind == MediaKind.LIVE
+    val hasVideoFormats = mediaInfo.availableResolutions.isNotEmpty()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -296,6 +297,7 @@ fun DownloadConfigSheet(
                 SegmentedButton(
                     selected = config.format == DownloadFormat.VIDEO_HD,
                     onClick = { onConfigChange { it.copy(format = DownloadFormat.VIDEO_HD) } },
+                    enabled = hasVideoFormats,
                     shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                     colors = SegmentedButtonDefaults.colors(
                         activeContainerColor = CrimsonContainer,

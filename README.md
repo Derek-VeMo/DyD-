@@ -1,6 +1,6 @@
 # Pulso Media
 
-**Pulso Media** es una aplicación Android minimalista de tema oscuro sólido para descargar videos en alta definición y extraer audio a **MP3 (320 kbps)** directamente en tu teléfono, sin servidores externos ni configuración previa.
+**Pulso Media** es una aplicación Android sin anuncios integrados para descargar videos y extraer audio a **MP3 (320 kbps)** directamente en tu teléfono, sin servidores externos ni configuración previa. La extracción usa yt-dlp y depende de que cada sitio permita acceder al contenido.
 
 ## Descarga directa
 
@@ -11,9 +11,9 @@ Descarga siempre la última versión desde este enlace:
 ## Funciones principales
 
 - **Todo directo en tu teléfono:** Descarga y convierte videos HD y MP3 desde tu propia red, sin servidores externos.
-- **Compartir desde YouTube:** Toca *Compartir* en YouTube, elige **Pulso Media** y configura tu descarga al instante.
+- **Compartir desde sitios compatibles:** Toca *Compartir* en una app de video, elige **Pulso Media** y configura tu descarga.
 - **Extracción rápida a MP3:** Botón dedicado accesible entre secciones para extraer audio a `320 kbps` en un solo toque.
-- **Calidad configurable:** Video HD hasta 4K (`720p` por defecto), subtítulos y selección de pista de audio doblado.
+- **Calidad real configurable:** Los formatos, resoluciones, pistas de audio y subtítulos se obtienen del extractor; no se ofrecen calidades ficticias.
 - **Listas de reproducción:** Selección individual o por lotes de videos disponibles.
 - **Transmisiones en vivo:** Captura configurable desde el inicio (DVR) o desde el momento actual.
 - **Cola y biblioteca local:** Las descargas esperan en orden FIFO según el límite de concurrencia elegido. La tarjeta muestra el porcentaje recibido de yt-dlp, velocidad y ETA cuando están disponibles, además de estados separados de preparación y conversión. Incluye cancelación, reintento y acceso rápido a tus archivos en `Descargas/PulsoMedia`.

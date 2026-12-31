@@ -17,7 +17,7 @@ import com.example.data.model.MediaKind
 import com.example.data.model.UpdateInfo
 import com.example.data.model.UpdateState
 import com.example.data.remote.MediaRepository
-import com.example.data.remote.YouTubeUrlParser
+import com.example.data.remote.MediaUrlParser
 import com.example.data.updater.AppUpdater
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -127,19 +127,19 @@ class MainViewModel(
     }
 
     fun handleSharedText(rawText: String?) {
-        val extracted = YouTubeUrlParser.extractFirstUrl(rawText)
+        val extracted = MediaUrlParser.extractFirstUrl(rawText)
         if (extracted != null) {
             _urlInput.value = extracted
             analyzeUrl(extracted, forceAudioMp3 = false)
         } else if (!rawText.isNullOrBlank()) {
-            emitMessage("El enlace compartido no pertenece a YouTube.")
+            emitMessage("No se encontró un enlace de video compatible.")
         }
     }
 
     fun analyzeCurrentUrl() {
-        val extracted = YouTubeUrlParser.extractFirstUrl(_urlInput.value)
+        val extracted = MediaUrlParser.extractFirstUrl(_urlInput.value)
         if (extracted == null) {
-            emitMessage("Ingresa una URL válida de YouTube (video, lista o directo).")
+            emitMessage("Pega un enlace HTTP o HTTPS de un sitio compatible.")
             return
         }
         _urlInput.value = extracted
@@ -151,7 +151,7 @@ class MainViewModel(
         viewModelScope.launch {
             _isAnalyzing.value = true
             val currentSettings = settingsDataStore.settingsFlow.first()
-            val result = repository.fetchMediaInfo(url, currentSettings)
+            val result = repository.fetchMediaInfo(url)
             _isAnalyzing.value = false
             result.onSuccess { info ->
                 val defaultSelectedPlaylist = info.playlistEntries
@@ -163,15 +163,21 @@ class MainViewModel(
                 }?.id ?: info.audioTracks.firstOrNull()?.id ?: "orig"
 
                 _downloadConfig.value = DownloadConfig(
-                    format = if (forceAudioMp3) DownloadFormat.AUDIO_MP3 else DownloadFormat.VIDEO_HD,
+                    format = if (forceAudioMp3 || info.availableResolutions.isEmpty()) {
+                        DownloadFormat.AUDIO_MP3
+                    } else {
+                        DownloadFormat.VIDEO_HD
+                    },
                     resolution = if (currentSettings.defaultResolution in info.availableResolutions) {
                         currentSettings.defaultResolution
                     } else {
                         info.availableResolutions.firstOrNull { it == "720p" }
-                            ?: info.availableResolutions.firstOrNull() ?: "720p"
+                            ?: info.availableResolutions.lastOrNull() ?: "720p"
                     },
                     audioBitrateKbps = currentSettings.defaultAudioBitrateKbps,
-                    includeSubtitles = currentSettings.defaultSubtitlesEnabled && !forceAudioMp3,
+                    includeSubtitles = currentSettings.defaultSubtitlesEnabled &&
+                        !forceAudioMp3 &&
+                        info.availableResolutions.isNotEmpty(),
                     subtitleLanguage = currentSettings.defaultSubtitleLanguage,
                     embedSubtitles = true,
                     audioTrackId = preferredTrack,
@@ -187,9 +193,9 @@ class MainViewModel(
 
     fun quickExtractMp3(rawUrl: String) {
         if (isQuickExtracting) return
-        val extracted = YouTubeUrlParser.extractFirstUrl(rawUrl)
+        val extracted = MediaUrlParser.extractFirstUrl(rawUrl)
         if (extracted == null) {
-            emitMessage("Ingresa una URL válida de YouTube para extraer MP3.")
+            emitMessage("Pega un enlace HTTP o HTTPS de un sitio compatible para extraer MP3.")
             return
         }
         isQuickExtracting = true
@@ -200,15 +206,15 @@ class MainViewModel(
                 _isAnalyzing.value = true
                 val currentSettings = settingsDataStore.settingsFlow.first()
                 repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
-                val info = repository.fetchMediaInfo(extracted, currentSettings).getOrNull()
+                val result = repository.fetchMediaInfo(extracted)
                 _isAnalyzing.value = false
-                if (info == null) {
-                    emitMessage("No se pudo obtener la información del video.")
+                val info = result.getOrElse { err ->
+                    emitMessage(err.localizedMessage ?: "No se pudo analizar el enlace.")
                     return@launch
                 }
                 if (info.availability == Availability.MEMBERS_ONLY) {
                     _activeMediaInfo.value = info
-                    emitMessage("Video exclusivo para miembros: requiere cuenta autenticada en YouTube.")
+                    emitMessage("Este contenido requiere una cuenta o membresía autorizada.")
                     return@launch
                 }
                 val task = DownloadTaskEntity(

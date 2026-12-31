@@ -10,10 +10,10 @@
     <!-- Quick Actions & Home -->
     <string name="hero_badge">ESTUDIO HD • MP3 320K</string>
     <string name="hero_title">Descarga sin fricción.</string>
-    <string name="hero_subtitle">Comparte desde YouTube o pega un enlace para elegir resolución, audio MP3, subtítulos o pista doblada.</string>
+    <string name="hero_subtitle">Comparte desde un sitio compatible o pega un enlace para elegir resolución, audio MP3 y subtítulos.</string>
     <string name="home_title">¿Qué quieres descargar?</string>
-    <string name="home_subtitle">Pega un enlace de YouTube para empezar. Puedes elegir calidad y formato después.</string>
-    <string name="url_input_placeholder">Pega un enlace de YouTube, playlist o directo…</string>
+    <string name="home_subtitle">Pega un enlace de un sitio compatible para ver sus formatos reales y elegir calidad.</string>
+    <string name="url_input_placeholder">Pega un enlace de video, lista o directo…</string>
     <string name="url_paste_action">Pegar</string>
     <string name="url_analyze_action">Analizar enlace</string>
     <string name="quick_mp3_fab">Extraer MP3</string>
@@ -37,7 +37,7 @@
     <string name="section_recent">Actividad reciente</string>
     <string name="action_see_all">Ver todo</string>
     <string name="empty_home_title">Listo para tu primer enlace</string>
-    <string name="empty_home_desc">Toca Compartir en YouTube y elige Pulso Media, o pega una URL arriba.</string>
+    <string name="empty_home_desc">Comparte desde tu app de video favorita y elige Pulso Media, o pega un enlace arriba.</string>
 
     <!-- Download Config Sheet -->
     <string name="sheet_title">Configurar descarga</string>
@@ -143,7 +143,7 @@
     <string name="update_saved_ok">APK guardado en Descargas/PulsoMedia</string>
 
     <!-- Errors -->
-    <string name="error_invalid_url">Ingresa una URL válida de YouTube (video, lista o directo).</string>
+    <string name="error_invalid_url">Ingresa un enlace HTTP o HTTPS de un sitio compatible.</string>
     <string name="error_network">No se pudo conectar. Revisa tu conexión o la URL del servidor.</string>
     <string name="error_backend_missing">Configura tu servidor backend en Ajustes para iniciar descargas reales.</string>
 </resources>
