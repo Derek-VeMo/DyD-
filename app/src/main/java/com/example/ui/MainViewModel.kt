@@ -6,14 +6,17 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.SettingsDataStore
 import com.example.data.model.AppSettings
+import com.example.data.model.AudioCodecPreference
 import com.example.data.model.Availability
 import com.example.data.model.DownloadConfig
 import com.example.data.model.DownloadFormat
 import com.example.data.model.DownloadStatus
 import com.example.data.model.EngineStatus
+import com.example.data.model.ExtractionRulesStatus
 import com.example.data.model.LiveCaptureMode
 import com.example.data.model.MediaInfo
 import com.example.data.model.MediaKind
+import com.example.data.model.RulesSource
 import com.example.data.model.UpdateInfo
 import com.example.data.model.UpdateState
 import com.example.data.remote.MediaRepository
@@ -53,6 +56,10 @@ class MainViewModel(
 
     val engineStatus: StateFlow<EngineStatus> = repository.engineStatus
 
+    val rulesStatus: StateFlow<ExtractionRulesStatus> = repository.rulesStatus
+
+    val liveProgressInfo: StateFlow<Map<Long, String>> = repository.liveProgressInfo
+
     private val _selectedTab = MutableStateFlow(AppTab.HOME)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
 
@@ -73,6 +80,9 @@ class MainViewModel(
 
     private val _isUpdatingEngine = MutableStateFlow(false)
     val isUpdatingEngine: StateFlow<Boolean> = _isUpdatingEngine.asStateFlow()
+
+    private val _isUpdatingRules = MutableStateFlow(false)
+    val isUpdatingRules: StateFlow<Boolean> = _isUpdatingRules.asStateFlow()
 
     private var isSubmittingDownload = false
     private var isQuickExtracting = false
@@ -126,6 +136,24 @@ class MainViewModel(
         }
     }
 
+    fun refreshRules() {
+        if (_isUpdatingRules.value) return
+        viewModelScope.launch {
+            _isUpdatingRules.value = true
+            val currentSettings = settingsDataStore.settingsFlow.first()
+            repository.refreshExtractionRules(currentSettings.githubRepo, currentSettings.githubToken)
+                .onSuccess { status ->
+                    emitMessage("Reglas actualizadas (v${status.version} · ${status.updatedAt})")
+                }
+                .onFailure { err ->
+                    emitMessage(
+                        "No se pudieron actualizar las reglas (${err.localizedMessage ?: "sin red"}). Se mantiene el respaldo local."
+                    )
+                }
+            _isUpdatingRules.value = false
+        }
+    }
+
     fun handleSharedText(rawText: String?) {
         val extracted = MediaUrlParser.extractFirstUrl(rawText)
         if (extracted != null) {
@@ -162,12 +190,18 @@ class MainViewModel(
                     it.languageCode.equals(currentSettings.preferredAudioLanguage, ignoreCase = true)
                 }?.id ?: info.audioTracks.firstOrNull()?.id ?: "orig"
 
+                val defaultAudioEnum = if (currentSettings.defaultAudioFormat == AudioCodecPreference.M4A) {
+                    DownloadFormat.AUDIO_M4A
+                } else {
+                    DownloadFormat.AUDIO_MP3
+                }
                 _downloadConfig.value = DownloadConfig(
                     format = if (forceAudioMp3 || info.availableResolutions.isEmpty()) {
-                        DownloadFormat.AUDIO_MP3
+                        defaultAudioEnum
                     } else {
                         DownloadFormat.VIDEO_HD
                     },
+                    audioPreference = currentSettings.defaultAudioFormat,
                     resolution = if (currentSettings.defaultResolution in info.availableResolutions) {
                         currentSettings.defaultResolution
                     } else {
@@ -195,7 +229,7 @@ class MainViewModel(
         if (isQuickExtracting) return
         val extracted = MediaUrlParser.extractFirstUrl(rawUrl)
         if (extracted == null) {
-            emitMessage("Pega un enlace HTTP o HTTPS de un sitio compatible para extraer MP3.")
+            emitMessage("Pega un enlace HTTP o HTTPS de un sitio compatible para extraer audio.")
             return
         }
         isQuickExtracting = true
@@ -203,35 +237,28 @@ class MainViewModel(
         _urlInput.value = extracted
         viewModelScope.launch {
             try {
-                _isAnalyzing.value = true
+                // Enqueue directly without a blocking pre-analysis subprocess so extraction starts immediately
                 val currentSettings = settingsDataStore.settingsFlow.first()
-                repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
-                val result = repository.fetchMediaInfo(extracted)
-                _isAnalyzing.value = false
-                val info = result.getOrElse { err ->
-                    emitMessage(err.localizedMessage ?: "No se pudo analizar el enlace.")
-                    return@launch
-                }
-                if (info.availability == Availability.MEMBERS_ONLY) {
-                    _activeMediaInfo.value = info
-                    emitMessage("Este contenido requiere una cuenta o membresía autorizada.")
-                    return@launch
-                }
+                val isM4a = currentSettings.defaultAudioFormat == AudioCodecPreference.M4A
+                val detectedKind = MediaUrlParser.detectKind(extracted)
                 val task = DownloadTaskEntity(
-                    sourceUrl = info.url,
-                    title = info.title,
-                    channel = info.channel,
-                    thumbnailUrl = info.thumbnailUrl,
-                    mediaKind = info.kind.name,
-                    format = DownloadFormat.AUDIO_MP3.name,
-                    qualityLabel = "${currentSettings.defaultAudioBitrateKbps} kbps",
+                    sourceUrl = extracted,
+                    title = if (isM4a) "Audio rápido (M4A)" else "Audio rápido (MP3)",
+                    channel = android.net.Uri.parse(extracted).host ?: "Fuente de audio",
+                    thumbnailUrl = MediaUrlParser.thumbnailUrlForVideo(extracted),
+                    mediaKind = detectedKind.name,
+                    format = if (isM4a) DownloadFormat.AUDIO_M4A.name else DownloadFormat.AUDIO_MP3.name,
+                    qualityLabel = if (isM4a) "M4A" else "${currentSettings.defaultAudioBitrateKbps} kbps",
                     audioTrackLabel = "Audio original",
                     status = DownloadStatus.QUEUED.name
                 )
                 val id = repository.enqueueTask(task)
                 _selectedTab.value = AppTab.QUEUE
-                emitMessage("Extrayendo MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) en tu teléfono.")
-                repository.startDownloadService(listOf(id))
+                emitMessage(
+                    if (isM4a) "Extrayendo audio M4A rápido en tu teléfono."
+                    else "Extrayendo MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) en tu teléfono."
+                )
+                repository.scheduleDownloads(listOf(id), currentSettings.wifiOnly)
             } finally {
                 isQuickExtracting = false
             }
@@ -262,10 +289,10 @@ class MainViewModel(
                 repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
                 val trackLabel = info.audioTracks.firstOrNull { it.id == config.audioTrackId }?.languageCode
                     ?.takeUnless { it == "orig" } ?: "Audio original"
-                val qualityLabel = if (config.format == DownloadFormat.AUDIO_MP3) {
-                    "${config.audioBitrateKbps} kbps"
-                } else {
-                    config.resolution
+                val qualityLabel = when (config.format) {
+                    DownloadFormat.AUDIO_M4A -> "M4A"
+                    DownloadFormat.AUDIO_MP3 -> "${config.audioBitrateKbps} kbps"
+                    DownloadFormat.VIDEO_HD -> config.resolution
                 }
                 val subLang = if (config.includeSubtitles && config.format == DownloadFormat.VIDEO_HD) {
                     config.subtitleLanguage
@@ -307,7 +334,7 @@ class MainViewModel(
                     _selectedTab.value = AppTab.QUEUE
                     val skipNote = if (skippedMembers > 0) " ($skippedMembers solo miembros omitidos)" else ""
                     emitMessage("${ids.size} elementos encolados$skipNote.")
-                    repository.startDownloadService(ids)
+                    repository.scheduleDownloads(ids, currentSettings.wifiOnly)
                 } else {
                     DownloadTaskEntity(
                         sourceUrl = info.url,
@@ -327,7 +354,7 @@ class MainViewModel(
                         _activeMediaInfo.value = null
                         _selectedTab.value = AppTab.QUEUE
                         emitMessage("Descarga iniciada en tu teléfono.")
-                        repository.startDownloadService(listOf(id))
+                        repository.scheduleDownloads(listOf(id), currentSettings.wifiOnly)
                     }
                 }
             } finally {
@@ -347,7 +374,8 @@ class MainViewModel(
     fun resumeTask(taskId: Long) {
         viewModelScope.launch {
             if (repository.resumeTask(taskId)) {
-                repository.startDownloadService(listOf(taskId))
+                val currentSettings = settingsDataStore.settingsFlow.first()
+                repository.scheduleDownloads(listOf(taskId), currentSettings.wifiOnly)
             }
         }
     }
@@ -355,7 +383,8 @@ class MainViewModel(
     fun retryTask(taskId: Long) {
         viewModelScope.launch {
             if (repository.resetForRetry(taskId)) {
-                repository.startDownloadService(listOf(taskId))
+                val currentSettings = settingsDataStore.settingsFlow.first()
+                repository.scheduleDownloads(listOf(taskId), currentSettings.wifiOnly)
             }
         }
     }
@@ -366,10 +395,13 @@ class MainViewModel(
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch {
+            val previous = settingsDataStore.settingsFlow.first()
             settingsDataStore.updateSettings(transform)
-            repository.setMaxConcurrentDownloads(
-                settingsDataStore.settingsFlow.first().maxConcurrentDownloads
-            )
+            val updated = settingsDataStore.settingsFlow.first()
+            repository.setMaxConcurrentDownloads(updated.maxConcurrentDownloads)
+            if (previous.wifiOnly != updated.wifiOnly) {
+                repository.reschedulePendingForNetworkPolicy(updated.wifiOnly)
+            }
         }
     }
 

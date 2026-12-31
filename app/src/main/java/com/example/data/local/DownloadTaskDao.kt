@@ -52,11 +52,12 @@ interface DownloadTaskDao {
     )
 
     @Query(
-        "UPDATE download_tasks SET status = :status, progress = 100, localUri = :localUri, mimeType = :mimeType, fileName = :fileName, sizeBytes = :sizeBytes, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id"
+        "UPDATE download_tasks SET status = :status, progress = 100, qualityLabel = :qualityLabel, localUri = :localUri, mimeType = :mimeType, fileName = :fileName, sizeBytes = :sizeBytes, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id"
     )
     suspend fun markCompleted(
         id: Long,
         status: String,
+        qualityLabel: String,
         localUri: String,
         mimeType: String,
         fileName: String,

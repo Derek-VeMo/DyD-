@@ -1,13 +1,19 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -149,8 +155,27 @@ private fun PulsoRoot(viewModel: MainViewModel) {
     val downloadConfig by viewModel.downloadConfig.collectAsStateWithLifecycle()
     val showQuickMp3 by viewModel.showQuickMp3Dialog.collectAsStateWithLifecycle()
     val engineStatus by viewModel.engineStatus.collectAsStateWithLifecycle()
+    val rulesStatus by viewModel.rulesStatus.collectAsStateWithLifecycle()
     val isUpdatingEngine by viewModel.isUpdatingEngine.collectAsStateWithLifecycle()
+    val isUpdatingRules by viewModel.isUpdatingRules.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val liveProgressInfo by viewModel.liveProgressInfo.collectAsStateWithLifecycle()
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Notifications remain gracefully skipped if denied */ }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.events.collectLatest { message ->
@@ -331,7 +356,8 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                                 onRetryTask = viewModel::retryTask,
                                 onDeleteTask = viewModel::deleteTask,
                                 onOpenTask = openTask,
-                                onShareTask = shareTask
+                                onShareTask = shareTask,
+                                liveProgressInfo = liveProgressInfo
                             )
                             AppTab.QUEUE -> QueueScreen(
                                 tasks = tasks,
@@ -341,7 +367,8 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                                 onRetryTask = viewModel::retryTask,
                                 onDeleteTask = viewModel::deleteTask,
                                 onOpenTask = openTask,
-                                onShareTask = shareTask
+                                onShareTask = shareTask,
+                                liveProgressInfo = liveProgressInfo
                             )
                             AppTab.LIBRARY -> LibraryScreen(
                                 tasks = tasks,
@@ -352,10 +379,13 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
                                 engineStatus = engineStatus,
+                                rulesStatus = rulesStatus,
                                 isUpdatingEngine = isUpdatingEngine,
+                                isUpdatingRules = isUpdatingRules,
                                 onUpdateSettings = viewModel::updateSettings,
                                 onReinitEngine = viewModel::reinitEngine,
                                 onUpdateEngine = viewModel::updateEngine,
+                                onRefreshRules = viewModel::refreshRules,
                                 onCheckUpdates = { repo, token -> viewModel.checkForUpdates(repo, token) }
                             )
                         }
@@ -379,6 +409,7 @@ private fun PulsoRoot(viewModel: MainViewModel) {
     // Fast MP3 Extraction Dialog
     if (showQuickMp3) {
         QuickMp3Dialog(
+            defaultAudioFormat = settings.defaultAudioFormat,
             defaultBitrateKbps = settings.defaultAudioBitrateKbps,
             initialUrl = urlInput,
             onExtract = viewModel::quickExtractMp3,

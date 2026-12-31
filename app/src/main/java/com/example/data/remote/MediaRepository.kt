@@ -3,13 +3,22 @@ package com.example.data.remote
 import android.content.ContentValues
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.Uri
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import com.example.DownloadWorker
 import com.example.data.local.DownloadTaskDao
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.model.AppSettings
@@ -17,6 +26,7 @@ import com.example.data.model.Availability
 import com.example.data.model.DownloadFormat
 import com.example.data.model.DownloadStatus
 import com.example.data.model.EngineStatus
+import com.example.data.model.ExtractionRulesStatus
 import com.example.data.model.MediaInfo
 import com.example.data.model.MediaKind
 import com.example.data.model.PlaylistEntry
@@ -25,9 +35,9 @@ import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
 import com.yausername.youtubedl_android.YoutubeDLRequest
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
@@ -42,18 +52,26 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import androidx.core.content.FileProvider
-import com.example.DownloadForegroundService
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+sealed class DownloadOutcome {
+    data object Completed : DownloadOutcome()
+    data object PausedOrCancelled : DownloadOutcome()
+    data object MembersOnly : DownloadOutcome()
+    data object RetryLater : DownloadOutcome()
+    data object Failed : DownloadOutcome()
+}
 
 class MediaRepository(
     private val context: Context,
-    private val taskDao: DownloadTaskDao
+    private val taskDao: DownloadTaskDao,
+    val rulesManager: ExtractionRulesManager = ExtractionRulesManager(context)
 ) {
     private companion object {
         const val TAG = "MediaRepository"
@@ -87,36 +105,26 @@ class MediaRepository(
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val progressUpdates = Channel<ProgressUpdate>(Channel.UNLIMITED)
     private val activeTaskIds = ConcurrentHashMap.newKeySet<Long>()
-    private val downloadScheduler = FifoDownloadScheduler<Long, AppSettings>(
-        scope = repoScope,
-        initialConcurrency = 1,
-        worker = { taskId, settings ->
-            activeTaskIds.add(taskId)
-            try {
-                processDownloadJobLocked(taskId, settings)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (err: Exception) {
-                Log.e(TAG, "No se pudo completar la descarga de la tarea $taskId.", err)
-                taskDao.updateStateIfActive(
-                    taskId,
-                    DownloadStatus.FAILED.name,
-                    0,
-                    err.localizedMessage ?: "Error al procesar la descarga."
-                )
-            } finally {
-                activeTaskIds.remove(taskId)
-            }
-        }
-    )
-
+    private val infoCache = MediaInfoCache(context.cacheDir)
     private val autoUpdatedThisSession = AtomicBoolean(false)
+
+    @Volatile
+    private var maxConcurrency = 1
+
+    private val slotMutex = Mutex()
+    private var activeSlots = 0
+    private val slotWaiters = ArrayDeque<CompletableDeferred<Unit>>()
 
     @Volatile
     private var aria2cAvailable = false
 
     private val _engineStatus = MutableStateFlow<EngineStatus>(EngineStatus.Initializing)
     val engineStatus: StateFlow<EngineStatus> = _engineStatus.asStateFlow()
+
+    val rulesStatus: StateFlow<ExtractionRulesStatus> = rulesManager.status
+
+    private val _liveProgressInfo = MutableStateFlow<Map<Long, String>>(emptyMap())
+    val liveProgressInfo: StateFlow<Map<Long, String>> = _liveProgressInfo.asStateFlow()
 
     val tasksFlow: Flow<List<DownloadTaskEntity>> = taskDao.observeAll()
 
@@ -149,7 +157,10 @@ class MediaRepository(
                 }
             }
         }
-        repoScope.launch { ensureEngineReady() }
+        repoScope.launch {
+            infoCache.pruneExpired()
+            ensureEngineReady()
+        }
     }
 
     suspend fun ensureEngineReady(): Boolean = withContext(Dispatchers.IO) {
@@ -203,6 +214,10 @@ class MediaRepository(
         }
     }
 
+    suspend fun refreshExtractionRules(repoInput: String, token: String): Result<ExtractionRulesStatus> {
+        return rulesManager.refreshFromGitHub(repoInput, token)
+    }
+
     private fun clearYtDlpCache() {
         runCatching {
             val cacheReq = YoutubeDLRequest(emptyList()).apply {
@@ -252,7 +267,7 @@ class MediaRepository(
                 )
                 isJsChallengeError(message) -> Result.failure(
                     IllegalStateException(
-                        "El sitio no pudo verificar el reproductor. Actualiza yt-dlp desde Ajustes e inténtalo de nuevo.",
+                        "El sitio no pudo verificar el reproductor. Actualiza yt-dlp o las reglas desde Ajustes.",
                         err
                     )
                 )
@@ -262,20 +277,67 @@ class MediaRepository(
     }
 
     private fun extractVideoInfoFast(url: String, detectedKind: MediaKind): MediaInfo {
-        val request = YoutubeDLRequest(url).apply {
-            addOption("--dump-single-json")
-            addOption("--no-playlist")
-            addOption("--no-warnings")
-            addOption("--skip-download")
-            addOption("--socket-timeout", "12")
-            addOption("--retries", "1")
-            findQuickJsBinaryPath()?.let { addOption("--js-runtimes", "quickjs:$it") }
-            if (MediaUrlParser.isYouTubeUrl(url)) {
-                addOption("--extractor-args", "youtube:player_client=android,web")
+        val rules = rulesManager.currentRules()
+        val hostOverride = rules.overrideForUrl(url)
+        val isYouTube = MediaUrlParser.isYouTubeUrl(url)
+        val qjsPath = findQuickJsBinaryPath()
+        val primaryClient = if (isYouTube) {
+            hostOverride?.extractorArgs ?: "youtube:player_client=${rules.youtubeClients.firstOrNull() ?: "android,web"}"
+        } else {
+            hostOverride?.extractorArgs
+        }
+
+        val attempts = buildList {
+            add(primaryClient)
+            if (isYouTube && rules.youtubeClients.size > 1) {
+                add("youtube:player_client=${rules.youtubeClients[1]}")
+            }
+            if (isYouTube) add(null)
+        }.distinct()
+
+        var lastError: Throwable? = null
+        for ((idx, extractorArgs) in attempts.withIndex()) {
+            val request = YoutubeDLRequest(url).apply {
+                addOption("--dump-single-json")
+                addOption("--no-playlist")
+                addOption("--no-warnings")
+                addOption("--skip-download")
+                addOption("--socket-timeout", rules.socketTimeoutSeconds.toString())
+                addOption("--retries", "1")
+                if (rules.noCheckCertificates) addOption("--no-check-certificates")
+                hostOverride?.userAgent?.let { addOption("--user-agent", it) }
+                hostOverride?.referer?.let { addOption("--referer", it) }
+                if (!qjsPath.isNullOrBlank()) addOption("--js-runtimes", "quickjs:$qjsPath")
+                if (!extractorArgs.isNullOrBlank()) addOption("--extractor-args", extractorArgs)
+                if (idx > 0 && rules.enableRemoteEjsOnChallenge) {
+                    addOption("--remote-components", "ejs:github")
+                }
+            }
+            try {
+                val response = YoutubeDL.getInstance().execute(request)
+                val rawJson = response.out.trim()
+                val parsed = YtDlpMediaInfoParser.parse(url, rawJson, detectedKind)
+                // Cache the resolved info JSON so the subsequent download starts immediately without re-extracting
+                infoCache.put(
+                    url = url,
+                    rawJson = rawJson,
+                    hasFragmentedStreams = parsed.hasFragmentedStreams,
+                    hasProgressiveStreams = parsed.hasProgressiveStreams
+                )
+                return parsed
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                lastError = err
+                val msg = err.localizedMessage ?: err.message.orEmpty()
+                if (isStrictMembersOnlyError(msg) || isPrivateOrUnavailableError(msg) || isUnsupportedUrlError(msg)) {
+                    throw err
+                }
+                if (DownloadNetworkDiagnostics.isDnsResolutionError(msg)) {
+                    throw err
+                }
             }
         }
-        val response = YoutubeDL.getInstance().execute(request)
-        return YtDlpMediaInfoParser.parse(url, response.out.trim(), detectedKind)
+        throw lastError ?: IllegalStateException("No se pudo extraer la información del enlace.")
     }
 
     private fun membersOnlyMediaInfo(url: String, kind: MediaKind): MediaInfo {
@@ -296,15 +358,17 @@ class MediaRepository(
     }
 
     private fun extractPlaylistFast(url: String): MediaInfo {
+        val rules = rulesManager.currentRules()
         val request = YoutubeDLRequest(url).apply {
             addOption("--dump-single-json")
             addOption("--flat-playlist")
             addOption("--no-warnings")
             addOption("--skip-download")
-            addOption("--socket-timeout", "12")
+            addOption("--socket-timeout", rules.socketTimeoutSeconds.toString())
             addOption("--retries", "1")
             if (MediaUrlParser.isYouTubeUrl(url)) {
-                addOption("--extractor-args", "youtube:player_client=android,web")
+                val client = rules.youtubeClients.firstOrNull() ?: "android,web"
+                addOption("--extractor-args", "youtube:player_client=$client")
             }
         }
 
@@ -374,32 +438,116 @@ class MediaRepository(
         )
     }
 
+    suspend fun getTaskById(taskId: Long): DownloadTaskEntity? = taskDao.getById(taskId)
+
+    fun isTaskActionable(status: DownloadStatus): Boolean = status in ACTIVE_DOWNLOAD_STATUSES
+
     suspend fun enqueueTask(task: DownloadTaskEntity): Long = taskDao.insert(task)
 
     suspend fun enqueueTasks(tasks: List<DownloadTaskEntity>): List<Long> = taskDao.insertAll(tasks)
 
     fun setMaxConcurrentDownloads(limit: Int) {
-        downloadScheduler.setConcurrency(limit)
+        maxConcurrency = limit.coerceIn(1, 3)
+        repoScope.launch { notifySlotWaiters() }
     }
 
-    fun startDownloadService(taskIds: List<Long>) {
-        DownloadForegroundService.start(context, taskIds)
-    }
+    suspend fun scheduleDownloads(taskIds: List<Long>, wifiOnly: Boolean) {
+        if (taskIds.isEmpty()) return
+        val workManager = WorkManager.getInstance(context)
+        val waitingForWifi = wifiOnly && !hasUnmeteredNetwork()
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .build()
 
-    suspend fun recoverableDownloadTaskIds(): List<Long> = taskDao.getActiveTaskIds()
-
-    suspend fun processDownloadJob(taskId: Long, settings: AppSettings) {
-        while (true) {
-            val task = taskDao.getById(taskId) ?: return
-            if (task.parsedStatus !in ACTIVE_DOWNLOAD_STATUSES) return
-            if (downloadScheduler.enqueue(taskId, settings)) return
-
-            while (downloadScheduler.isScheduled(taskId)) {
-                val latest = taskDao.getById(taskId) ?: return
-                if (latest.parsedStatus !in ACTIVE_DOWNLOAD_STATUSES) return
-                delay(100)
+        for (taskId in taskIds) {
+            if (waitingForWifi) {
+                taskDao.updateStateIfActive(
+                    id = taskId,
+                    status = DownloadStatus.QUEUED.name,
+                    progress = 0,
+                    errorMessage = null,
+                    progressText = "Esperando Wi-Fi…"
+                )
+                setLiveProgress(taskId, "Esperando Wi-Fi…")
             }
-            delay(50)
+            val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+                .setInputData(workDataOf(DownloadWorker.KEY_TASK_ID to taskId))
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                .addTag(DownloadWorker.TAG_DOWNLOAD)
+                .build()
+            workManager.enqueueUniqueWork(
+                DownloadWorker.uniqueWorkName(taskId),
+                ExistingWorkPolicy.REPLACE,
+                request
+            )
+        }
+    }
+
+    suspend fun reschedulePendingForNetworkPolicy(wifiOnly: Boolean) {
+        val activeIds = taskDao.getActiveTaskIds()
+        if (activeIds.isEmpty()) return
+        // Only reschedule tasks not actively downloading right now when switching constraints
+        val queuedIds = activeIds.filterNot { activeTaskIds.contains(it) }
+        if (queuedIds.isNotEmpty()) {
+            scheduleDownloads(queuedIds, wifiOnly)
+        }
+    }
+
+    suspend fun onWorkerCancelled(taskId: Long) {
+        clearLiveProgress(taskId)
+        val task = taskDao.getById(taskId)
+        val processId = task?.remoteJobId ?: "pulso_task_$taskId"
+        runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+        if (task != null && task.parsedStatus in ACTIVE_DOWNLOAD_STATUSES) {
+            taskDao.updateCancelledIfActive(taskId)
+            File(context.cacheDir, "downloads/$taskId").deleteRecursively()
+        }
+    }
+
+    private suspend fun acquireDownloadSlot() {
+        val waiter = slotMutex.withLock {
+            if (activeSlots < maxConcurrency) {
+                activeSlots++
+                return
+            }
+            CompletableDeferred<Unit>().also { slotWaiters.addLast(it) }
+        }
+        waiter.await()
+    }
+
+    private suspend fun releaseDownloadSlot() {
+        slotMutex.withLock {
+            activeSlots = (activeSlots - 1).coerceAtLeast(0)
+            dispatchWaitersLocked()
+        }
+    }
+
+    private suspend fun notifySlotWaiters() {
+        slotMutex.withLock {
+            dispatchWaitersLocked()
+        }
+    }
+
+    private fun dispatchWaitersLocked() {
+        while (activeSlots < maxConcurrency && slotWaiters.isNotEmpty()) {
+            val next = slotWaiters.removeFirst()
+            activeSlots++
+            if (!next.complete(Unit)) {
+                activeSlots = (activeSlots - 1).coerceAtLeast(0)
+            }
+        }
+    }
+
+    private fun setLiveProgress(taskId: Long, text: String) {
+        _liveProgressInfo.update { current ->
+            if (current[taskId] == text) current else current + (taskId to text)
+        }
+    }
+
+    private fun clearLiveProgress(taskId: Long) {
+        _liveProgressInfo.update { current ->
+            if (taskId !in current) current else current - taskId
         }
     }
 
@@ -410,44 +558,109 @@ class MediaRepository(
     }
 
     private suspend fun resetProgressForAttempt(taskId: Long, message: String) {
+        setLiveProgress(taskId, message)
         val completed = CompletableDeferred<Unit>()
         progressUpdates.send(ProgressUpdate.Reset(taskId, message, completed))
         completed.await()
     }
 
     private fun hasValidatedInternet(): Boolean {
-        val connectivityManager =
-            context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val network = connectivityManager.activeNetwork ?: return false
-        return connectivityManager.getNetworkCapabilities(network)
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        return cm.getNetworkCapabilities(network)
             ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
     }
 
-    private suspend fun processDownloadJobLocked(taskId: Long, settings: AppSettings) = withContext(Dispatchers.IO) {
-        val task = taskDao.getById(taskId) ?: return@withContext
+    private fun hasUnmeteredNetwork(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    suspend fun executeDownloadTask(
+        taskId: Long,
+        settings: AppSettings,
+        onProgressUpdate: (title: String, progress: Int, text: String, indeterminate: Boolean) -> Unit = { _, _, _, _ -> }
+    ): DownloadOutcome = withContext(Dispatchers.IO) {
+        setMaxConcurrentDownloads(settings.maxConcurrentDownloads)
+        acquireDownloadSlot()
+        activeTaskIds.add(taskId)
+        try {
+            processDownloadJobLocked(taskId, settings, onProgressUpdate)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Exception) {
+            Log.e(TAG, "No se pudo completar la descarga de la tarea $taskId.", err)
+            taskDao.updateStateIfActive(
+                taskId,
+                DownloadStatus.FAILED.name,
+                0,
+                err.localizedMessage ?: "Error al procesar la descarga."
+            )
+            DownloadOutcome.Failed
+        } finally {
+            activeTaskIds.remove(taskId)
+            clearLiveProgress(taskId)
+            releaseDownloadSlot()
+        }
+    }
+
+    private suspend fun processDownloadJobLocked(
+        taskId: Long,
+        settings: AppSettings,
+        onProgressUpdate: (title: String, progress: Int, text: String, indeterminate: Boolean) -> Unit
+    ): DownloadOutcome {
+        val task = taskDao.getById(taskId) ?: return DownloadOutcome.PausedOrCancelled
         if (task.parsedStatus == DownloadStatus.MEMBERS_ONLY ||
             task.parsedStatus == DownloadStatus.CANCELLED ||
             task.parsedStatus == DownloadStatus.PAUSED
         ) {
-            return@withContext
+            return DownloadOutcome.PausedOrCancelled
         }
 
-        taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 0, null)
+        if (settings.wifiOnly && !hasUnmeteredNetwork()) {
+            taskDao.updateStateIfActive(
+                id = taskId,
+                status = DownloadStatus.QUEUED.name,
+                progress = 0,
+                errorMessage = null,
+                progressText = "Esperando Wi-Fi…"
+            )
+            setLiveProgress(taskId, "Esperando Wi-Fi…")
+            onProgressUpdate(task.title, 0, "Esperando Wi-Fi…", true)
+            return DownloadOutcome.RetryLater
+        }
+
+        val cachedInfo = infoCache.getValid(task.sourceUrl)
+        val prepLabel = if (cachedInfo != null) {
+            "Iniciando al instante (caché listo)…"
+        } else {
+            "Preparando extracción…"
+        }
+        taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 0, null, prepLabel)
+        setLiveProgress(taskId, prepLabel)
+        onProgressUpdate(task.title, 0, prepLabel, true)
 
         val ready = ensureEngineReady()
         if (!ready) {
             val err = (_engineStatus.value as? EngineStatus.Error)?.message
                 ?: "No se pudo inicializar el motor integrado."
             taskDao.updateStateIfActive(taskId, DownloadStatus.FAILED.name, 0, err)
-            return@withContext
+            return DownloadOutcome.Failed
         }
 
         val processId = "pulso_task_$taskId"
         taskDao.updateRemoteJobId(taskId, processId)
 
         val workDir = File(context.cacheDir, "downloads/$taskId").apply { mkdirs() }
+        val rules = rulesManager.currentRules()
+        val hostOverride = rules.overrideForUrl(task.sourceUrl)
 
-        val isAudio = task.parsedFormat == DownloadFormat.AUDIO_MP3
+        val isAudio = task.parsedFormat.isAudio
+        val isM4aFast = DownloadRequestBuilder.isM4aTask(task)
         val bitrate = if (isAudio) {
             task.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: settings.defaultAudioBitrateKbps
         } else {
@@ -463,55 +676,15 @@ class MediaRepository(
         val isLiveTask = task.parsedMediaKind == MediaKind.LIVE
         var disableJsRuntimeFlags = false
         var disableRemoteComponents = true
-        var disableAria2c = !aria2cAvailable || isLiveTask
+        var forceDisableAria2c = false
         var dnsRetryCount = 0
 
-        // Start without remote EJS downloads; enable them only if the first client hits a JS challenge.
-        val youtubeStrategies = listOf(
-            DownloadStrategy(
-                extractorArgs = null,
-                useQuickJs = true,
-                allowUnconstrainedFormat = false,
-                forceMp4Merge = true
-            ),
-            DownloadStrategy(
-                extractorArgs = "youtube:player_client=android,web",
-                useQuickJs = true,
-                allowUnconstrainedFormat = false,
-                forceMp4Merge = true
-            ),
-            DownloadStrategy(
-                extractorArgs = "youtube:player_client=ios,mweb",
-                useQuickJs = true,
-                allowUnconstrainedFormat = true,
-                forceMp4Merge = true
-            )
+        val strategies = DownloadRequestBuilder.buildStrategies(
+            isYouTube = MediaUrlParser.isYouTubeUrl(task.sourceUrl),
+            rules = rules,
+            hostOverride = hostOverride,
+            hasCachedInfo = cachedInfo != null
         )
-        val genericSiteStrategies = listOf(
-            DownloadStrategy(
-                extractorArgs = null,
-                useQuickJs = true,
-                allowUnconstrainedFormat = false,
-                forceMp4Merge = false
-            ),
-            DownloadStrategy(
-                extractorArgs = null,
-                useQuickJs = true,
-                allowUnconstrainedFormat = true,
-                forceMp4Merge = false
-            ),
-            DownloadStrategy(
-                extractorArgs = null,
-                useQuickJs = false,
-                allowUnconstrainedFormat = true,
-                forceMp4Merge = false
-            )
-        )
-        val strategies = if (MediaUrlParser.isYouTubeUrl(task.sourceUrl)) {
-            youtubeStrategies
-        } else {
-            genericSiteStrategies
-        }
 
         var lastError: String? = null
 
@@ -522,34 +695,58 @@ class MediaRepository(
                 latestBeforeAttempt.parsedStatus == DownloadStatus.PAUSED
             ) {
                 if (latestBeforeAttempt?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
-                return@withContext
+                return DownloadOutcome.PausedOrCancelled
             }
 
-            val useAria2cForAttempt = !disableAria2c && strategy.allowAria2c
-            val request = buildDownloadRequest(
+            val useAria2cForAttempt = DownloadRequestBuilder.shouldUseAria2c(
+                rules = rules,
+                hostOverride = hostOverride,
+                aria2cAvailable = aria2cAvailable,
+                isLiveTask = isLiveTask,
+                hasFragmentedStreams = cachedInfo?.hasFragmentedStreams ?: false,
+                hasProgressiveStreams = cachedInfo?.hasProgressiveStreams ?: true,
+                forceDisabled = forceDisableAria2c,
+                strategyAllowsAria2c = strategy.allowAria2c
+            )
+
+            val request = DownloadRequestBuilder.build(
                 task = task,
                 workDir = workDir,
                 isAudio = isAudio,
+                isM4aFast = isM4aFast,
                 bitrate = bitrate,
                 height = height,
                 strategy = strategy,
+                rules = rules,
+                hostOverride = hostOverride,
+                cachedInfoFile = cachedInfo?.infoJsonFile,
                 qjsPath = if (disableJsRuntimeFlags) null else qjsPath,
-                useRemoteComponents = strategy.useQuickJs && !disableJsRuntimeFlags && !disableRemoteComponents,
+                useRemoteComponents = strategy.useQuickJs &&
+                    !disableJsRuntimeFlags &&
+                    !disableRemoteComponents &&
+                    rules.enableRemoteEjsOnChallenge,
                 useAria2c = useAria2cForAttempt,
-                forceIpv4 = index > 0
+                forceIpv4 = index > 1
             )
 
             var lastSavedProgress = -1
             var lastProgressUpdateAt = 0L
             var lastReportedStatus: String? = null
             try {
+                val startHint = when {
+                    strategy.useCachedInfoJson && useAria2cForAttempt -> "Descarga segmentada (aria2c)…"
+                    strategy.useCachedInfoJson -> "Descarga por fragmentos paralelos…"
+                    else -> latestBeforeAttempt.progressText ?: "Descargando…"
+                }
                 taskDao.updateStateIfActive(
                     taskId,
                     DownloadStatus.DOWNLOADING.name,
                     0,
                     errorMessage = null,
-                    progressText = latestBeforeAttempt.progressText
+                    progressText = startHint
                 )
+                setLiveProgress(taskId, startHint)
+                onProgressUpdate(task.title, 0, startHint, true)
 
                 YoutubeDL.getInstance().execute(request, processId) { progress, etaSeconds, line ->
                     val pct = progress.toInt().coerceIn(0, 100)
@@ -560,18 +757,28 @@ class MediaRepository(
                     val nextStatus = if (isConverting) DownloadStatus.CONVERTING.name else DownloadStatus.DOWNLOADING.name
                     val now = System.currentTimeMillis()
                     val shouldReport = nextStatus != lastReportedStatus ||
-                        (!isConverting && (pct >= lastSavedProgress + 1 || now - lastProgressUpdateAt >= 1_000))
+                        (!isConverting && (pct >= lastSavedProgress + 1 || now - lastProgressUpdateAt >= 900))
                     if (shouldReport) {
+                        val displayText = if (isConverting) {
+                            when {
+                                isAudio && isM4aFast -> "Empaquetando M4A sin recodificar…"
+                                isAudio -> "Convirtiendo audio a MP3…"
+                                line.contains("[EmbedSubtitle]", ignoreCase = true) -> "Incrustando subtítulos…"
+                                else -> "Uniendo video y audio (sin recodificar)…"
+                            }
+                        } else {
+                            DownloadProgressFormatter.format(line, etaSeconds) ?: "Descargando… $pct%"
+                        }
+                        setLiveProgress(taskId, displayText)
                         progressUpdates.trySend(
                             ProgressUpdate.Report(
                                 taskId = taskId,
                                 status = nextStatus,
                                 progress = pct,
-                                progressText = if (isConverting) null else {
-                                    DownloadProgressFormatter.format(line, etaSeconds)
-                                }
+                                progressText = displayText
                             )
                         )
+                        onProgressUpdate(task.title, pct, displayText, isConverting)
                         lastSavedProgress = maxOf(lastSavedProgress, pct)
                         lastProgressUpdateAt = now
                         lastReportedStatus = nextStatus
@@ -585,30 +792,38 @@ class MediaRepository(
                     latestAfter.parsedStatus == DownloadStatus.PAUSED
                 ) {
                     if (latestAfter?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
-                    return@withContext
+                    return DownloadOutcome.PausedOrCancelled
                 }
 
                 val producedFiles = workDir.listFiles()?.filter { it.isFile }.orEmpty()
                 if (producedFiles.isEmpty()) {
                     lastError = "No se generó ningún archivo de salida."
+                    if (strategy.useCachedInfoJson) infoCache.invalidate(task.sourceUrl)
                     if (index < strategies.lastIndex) {
                         resetProgressForAttempt(taskId, "Reintentando con otro formato…")
                     }
                     continue
                 }
 
-                val targetExt = if (isAudio) "mp3" else "mp4"
+                val targetExt = when {
+                    isM4aFast -> "m4a"
+                    isAudio -> "mp3"
+                    else -> "mp4"
+                }
                 val outputFile = producedFiles.firstOrNull { it.extension.equals(targetExt, ignoreCase = true) }
                     ?: producedFiles.filterNot { isSubtitleFile(it) }.maxByOrNull { it.length() }
                     ?: producedFiles.first()
 
                 val mime = MimeTypeMap.getSingleton()
                     .getMimeTypeFromExtension(outputFile.extension.lowercase(Locale.ROOT))
-                    ?: if (isAudio) "audio/mpeg" else "video/mp4"
+                    ?: when {
+                        outputFile.extension.equals("m4a", ignoreCase = true) -> "audio/mp4"
+                        isAudio -> "audio/mpeg"
+                        else -> "video/mp4"
+                    }
 
                 saveFileToMediaStore(taskId, outputFile, sanitizeFileName(outputFile.name), mime)
 
-                // Preserve external subtitle files when embedSubtitles is disabled
                 if (!isAudio && !task.subtitleLanguage.isNullOrBlank() && !task.embedSubtitles) {
                     producedFiles.filter { isSubtitleFile(it) && it != outputFile }.forEach { subFile ->
                         runCatching {
@@ -621,11 +836,9 @@ class MediaRepository(
                 }
 
                 workDir.deleteRecursively()
-                return@withContext
+                return DownloadOutcome.Completed
             } catch (err: Throwable) {
-                if (err is CancellationException) {
-                    throw err
-                }
+                if (err is CancellationException) throw err
                 flushProgressUpdates()
                 val latestOnErr = taskDao.getById(taskId)
                 if (latestOnErr == null ||
@@ -633,11 +846,15 @@ class MediaRepository(
                     latestOnErr.parsedStatus == DownloadStatus.PAUSED
                 ) {
                     if (latestOnErr?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
-                    return@withContext
+                    return DownloadOutcome.PausedOrCancelled
                 }
 
                 val msg = err.localizedMessage ?: err.message ?: "Error al procesar la descarga."
                 lastError = msg
+
+                if (strategy.useCachedInfoJson) {
+                    infoCache.invalidate(task.sourceUrl)
+                }
 
                 if (isStrictMembersOnlyError(msg)) {
                     workDir.deleteRecursively()
@@ -645,9 +862,9 @@ class MediaRepository(
                         taskId,
                         DownloadStatus.MEMBERS_ONLY.name,
                         0,
-                        "YouTube requiere una membresía activa para descargar este contenido."
+                        "La plataforma requiere una membresía activa para descargar este contenido."
                     )
-                    return@withContext
+                    return DownloadOutcome.MembersOnly
                 }
 
                 if (isPrivateOrUnavailableError(msg)) {
@@ -658,12 +875,22 @@ class MediaRepository(
                         0,
                         "Este video es privado o no está disponible."
                     )
-                    return@withContext
+                    return DownloadOutcome.Failed
                 }
 
                 if (DownloadNetworkDiagnostics.isDnsResolutionError(msg)) {
-                    if (dnsRetryCount >= 2 || index >= strategies.lastIndex) break
-                    disableAria2c = true
+                    if (dnsRetryCount >= 2 || index >= strategies.lastIndex) {
+                        workDir.deleteRecursively()
+                        taskDao.updateStateIfActive(
+                            taskId,
+                            DownloadStatus.QUEUED.name,
+                            0,
+                            DownloadNetworkDiagnostics.message(hasValidatedInternet()),
+                            "Reintentando automáticamente al recuperar red…"
+                        )
+                        return DownloadOutcome.RetryLater
+                    }
+                    forceDisableAria2c = true
                     dnsRetryCount++
                     resetProgressForAttempt(taskId, "Reintentando conexión DNS · intento $dnsRetryCount/2")
                     delay(500L * dnsRetryCount)
@@ -674,7 +901,7 @@ class MediaRepository(
                     val lower = msg.lowercase(Locale.ROOT)
                     if (lower.contains("remote-components")) {
                         disableRemoteComponents = true
-                    } else {
+                    } else if (lower.contains("js-runtimes")) {
                         disableJsRuntimeFlags = true
                         disableRemoteComponents = true
                     }
@@ -684,7 +911,6 @@ class MediaRepository(
                         if (updateResult.isFailure) {
                             autoUpdatedThisSession.set(false)
                         } else {
-                            // Updated yt-dlp supports modern JS/EJS flags
                             disableJsRuntimeFlags = false
                             disableRemoteComponents = false
                         }
@@ -695,36 +921,37 @@ class MediaRepository(
                     continue
                 }
 
-                if (isAria2cError(msg) && !disableAria2c) {
-                    disableAria2c = true
-                    resetProgressForAttempt(taskId, "Cambiando el método de descarga…")
+                if (isAria2cError(msg) && !forceDisableAria2c) {
+                    forceDisableAria2c = true
+                    resetProgressForAttempt(taskId, "Cambiando a fragmentos nativos…")
                     continue
                 }
 
                 val isForbidden = isHttp403Error(msg)
-                val shouldRetryWithFallback = isForbidden ||
+                val shouldRetryWithFallback = strategy.useCachedInfoJson ||
+                    isForbidden ||
                     isFormatNotAvailableError(msg) ||
                     isJsChallengeError(msg)
 
                 if (shouldRetryWithFallback) {
-                    // Only wipe yt-dlp cache on HTTP 403 so player JS stays cached across normal downloads
-                    if (isForbidden) {
+                    if (isForbidden && !strategy.useCachedInfoJson) {
                         clearYtDlpCache()
-                        if (!disableAria2c) {
-                            disableAria2c = true
-                        }
+                        forceDisableAria2c = true
                     }
-                    if (isJsChallengeError(msg) || isForbidden) {
+                    if ((isJsChallengeError(msg) || isForbidden) && rules.enableRemoteEjsOnChallenge) {
                         disableRemoteComponents = false
                     }
                     if (index < strategies.lastIndex) {
-                        resetProgressForAttempt(taskId, "Reintentando con otro cliente…")
+                        val hint = if (strategy.useCachedInfoJson) {
+                            "Renovando enlace del video…"
+                        } else {
+                            "Reintentando con otro cliente…"
+                        }
+                        resetProgressForAttempt(taskId, hint)
                     }
-                    // Continue loop to next client/format fallback strategy
                     continue
                 }
 
-                // Non-retryable fatal error: stop retrying
                 break
             }
         }
@@ -734,111 +961,21 @@ class MediaRepository(
             lastError != null && DownloadNetworkDiagnostics.isDnsResolutionError(lastError) ->
                 DownloadNetworkDiagnostics.message(hasValidatedInternet())
             lastError != null && isHttp403Error(lastError) ->
-                "YouTube devolvió HTTP 403. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
+                "El servidor devolvió HTTP 403. Actualiza yt-dlp o las reglas en Ajustes e inténtalo de nuevo."
             lastError != null && isFormatNotAvailableError(lastError) ->
-                "No se encontró un formato compatible para este video. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
+                "No se encontró un formato compatible para este video. Actualiza yt-dlp e inténtalo de nuevo."
             lastError != null && isJsChallengeError(lastError) ->
-                "No se pudo resolver la verificación de YouTube. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
+                "No se pudo resolver la verificación del reproductor. Actualiza yt-dlp o las reglas en Ajustes."
             else -> (lastError ?: "No se pudo completar la descarga.").take(220)
         }
         taskDao.updateStateIfActive(taskId, DownloadStatus.FAILED.name, 0, finalMsg)
+        return DownloadOutcome.Failed
     }
-
-    private data class DownloadStrategy(
-        val extractorArgs: String?,
-        val useQuickJs: Boolean,
-        val allowUnconstrainedFormat: Boolean,
-        val forceMp4Merge: Boolean = true,
-        val allowAria2c: Boolean = true
-    )
 
     private fun findQuickJsBinaryPath(): String? {
         val libDir = context.applicationInfo.nativeLibraryDir ?: return null
         val candidate = File(libDir, "libqjs.so")
         return candidate.takeIf { it.exists() }?.absolutePath
-    }
-
-    private fun buildDownloadRequest(
-        task: DownloadTaskEntity,
-        workDir: File,
-        isAudio: Boolean,
-        bitrate: Int,
-        height: Int,
-        strategy: DownloadStrategy,
-        qjsPath: String?,
-        useRemoteComponents: Boolean,
-        useAria2c: Boolean,
-        forceIpv4: Boolean
-    ): YoutubeDLRequest = YoutubeDLRequest(task.sourceUrl).apply {
-        addOption("-o", "${workDir.absolutePath}/%(title).100s.%(ext)s")
-        addOption("--no-playlist")
-        addOption("--no-warnings")
-        addOption("--no-mtime")
-        addOption("--no-check-certificates")
-        addOption("--continue")
-        addOption("--socket-timeout", "12")
-        addOption("--retries", "2")
-        addOption("--fragment-retries", "2")
-
-        if (forceIpv4) {
-            addOption("--force-ipv4")
-        }
-
-        if (useAria2c) {
-            addOption("--downloader", "libaria2c.so")
-            addOption(
-                "--downloader-args",
-                "aria2c:--min-split-size=1M --max-connection-per-server=8 --split=8 --max-concurrent-downloads=8 --file-allocation=none --summary-interval=1 --retry-wait=2 --max-tries=5"
-            )
-        } else {
-            // Native chunked parallel fragment settings to avoid YouTube single-stream throttling
-            addOption("--concurrent-fragments", "6")
-            addOption("--http-chunk-size", "10M")
-            addOption("--buffer-size", "64K")
-            addOption("--throttled-rate", "100K")
-        }
-
-        if (strategy.useQuickJs && !qjsPath.isNullOrBlank()) {
-            addOption("--js-runtimes", "quickjs:$qjsPath")
-        }
-        if (useRemoteComponents) {
-            addOption("--remote-components", "ejs:github")
-        }
-
-        if (!strategy.extractorArgs.isNullOrBlank()) {
-            addOption("--extractor-args", strategy.extractorArgs)
-        }
-
-        if (task.liveModeLabel == "DVR") {
-            addOption("--live-from-start")
-        }
-
-        if (isAudio) {
-            if (!strategy.allowUnconstrainedFormat) {
-                addOption("-f", "ba[ext=m4a]/ba/bestaudio/b/best")
-            }
-            addOption("-x")
-            addOption("--audio-format", "mp3")
-            addOption("--audio-quality", "${bitrate}K")
-        } else {
-            val trackLang = task.audioTrackLabel.takeIf {
-                it.isNotBlank() && !it.equals("Audio original", ignoreCase = true)
-            }
-            addOption("-f", buildVideoFormatSelector(height, trackLang))
-            if (strategy.forceMp4Merge) {
-                addOption("--merge-output-format", "mp4")
-            }
-
-            if (!task.subtitleLanguage.isNullOrBlank()) {
-                addOption("--write-subs")
-                addOption("--write-auto-subs")
-                addOption("--sub-langs", task.subtitleLanguage)
-                addOption("--convert-subs", "srt")
-                if (task.embedSubtitles) {
-                    addOption("--embed-subs")
-                }
-            }
-        }
     }
 
     private suspend fun saveFileToMediaStore(
@@ -913,18 +1050,21 @@ class MediaRepository(
     }
 
     suspend fun cancelTask(taskId: Long) {
-        downloadScheduler.cancelPending(taskId)
+        clearLiveProgress(taskId)
         val task = taskDao.getById(taskId)
         val processId = task?.remoteJobId ?: "pulso_task_$taskId"
         taskDao.updateCancelledIfActive(taskId)
+        WorkManager.getInstance(context).cancelUniqueWork(DownloadWorker.uniqueWorkName(taskId))
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+        File(context.cacheDir, "downloads/$taskId").deleteRecursively()
     }
 
     suspend fun pauseTask(taskId: Long) {
-        downloadScheduler.cancelPending(taskId)
+        clearLiveProgress(taskId)
         val task = taskDao.getById(taskId) ?: return
         if (taskDao.updatePausedIfActive(taskId) > 0) {
             val processId = task.remoteJobId ?: "pulso_task_$taskId"
+            WorkManager.getInstance(context).cancelUniqueWork(DownloadWorker.uniqueWorkName(taskId))
             runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
         }
     }
@@ -932,16 +1072,18 @@ class MediaRepository(
     suspend fun resumeTask(taskId: Long): Boolean = taskDao.resumePaused(taskId) > 0
 
     suspend fun deleteTask(taskId: Long) {
-        downloadScheduler.cancelPending(taskId)
+        clearLiveProgress(taskId)
         val task = taskDao.getById(taskId)
         val processId = task?.remoteJobId ?: "pulso_task_$taskId"
         taskDao.updateCancelledIfActive(taskId)
+        WorkManager.getInstance(context).cancelUniqueWork(DownloadWorker.uniqueWorkName(taskId))
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+        File(context.cacheDir, "downloads/$taskId").deleteRecursively()
         taskDao.deleteById(taskId)
     }
 
     suspend fun resetForRetry(taskId: Long): Boolean {
-        if (activeTaskIds.contains(taskId) || downloadScheduler.isScheduled(taskId)) return false
+        if (activeTaskIds.contains(taskId)) return false
         return taskDao.resetForRetry(taskId) > 0
     }
 

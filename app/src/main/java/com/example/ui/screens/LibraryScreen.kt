@@ -51,7 +51,7 @@ fun LibraryScreen(
         when (selectedFilter) {
             LibraryFilter.ALL -> completed
             LibraryFilter.VIDEO -> completed.filter { it.parsedFormat == DownloadFormat.VIDEO_HD }
-            LibraryFilter.AUDIO -> completed.filter { it.parsedFormat == DownloadFormat.AUDIO_MP3 }
+            LibraryFilter.AUDIO -> completed.filter { it.parsedFormat.isAudio }
         }
     }
 

@@ -45,7 +45,8 @@ fun QueueScreen(
     onRetryTask: (Long) -> Unit,
     onDeleteTask: (Long) -> Unit,
     onOpenTask: (DownloadTaskEntity) -> Unit,
-    onShareTask: (DownloadTaskEntity) -> Unit
+    onShareTask: (DownloadTaskEntity) -> Unit,
+    liveProgressInfo: Map<Long, String> = emptyMap()
 ) {
     var selectedFilter by remember { mutableStateOf(QueueFilter.ALL) }
 
@@ -134,7 +135,8 @@ fun QueueScreen(
                         onRetry = { onRetryTask(task.id) },
                         onDelete = { onDeleteTask(task.id) },
                         onOpen = { onOpenTask(task) },
-                        onShare = { onShareTask(task) }
+                        onShare = { onShareTask(task) },
+                        liveStatusText = liveProgressInfo[task.id]
                     )
                 }
             }

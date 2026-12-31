@@ -87,4 +87,25 @@ class YtDlpMediaInfoParserTest {
             detectedKind = MediaKind.VIDEO
         )
     }
+
+    @Test
+    fun `detects fragmented HLS and DASH protocols`() {
+        val info = YtDlpMediaInfoParser.parse(
+            url = "https://video.example/hls/123",
+            jsonText = """
+                {
+                  "id": "123",
+                  "title": "HLS stream",
+                  "formats": [
+                    {"height": 1080, "vcodec": "avc1", "acodec": "none", "protocol": "m3u8_native"},
+                    {"vcodec": "none", "acodec": "mp4a", "protocol": "http_dash_segments"}
+                  ]
+                }
+            """.trimIndent(),
+            detectedKind = MediaKind.VIDEO
+        )
+
+        assertTrue(info.hasFragmentedStreams)
+        assertFalse(info.hasProgressiveStreams)
+    }
 }

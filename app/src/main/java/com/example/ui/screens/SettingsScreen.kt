@@ -52,8 +52,11 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.AppSettings
+import com.example.data.model.AudioCodecPreference
 import com.example.data.model.EngineStatus
+import com.example.data.model.ExtractionRulesStatus
 import com.example.data.model.MediaInfo
+import com.example.data.model.RulesSource
 import com.example.ui.theme.CrimsonCore
 import com.example.ui.theme.ElevatedSlate
 import com.example.ui.theme.HairlineBorder
@@ -65,10 +68,13 @@ import com.example.ui.theme.StatusWarning
 fun SettingsScreen(
     settings: AppSettings,
     engineStatus: EngineStatus,
+    rulesStatus: ExtractionRulesStatus = ExtractionRulesStatus(),
     isUpdatingEngine: Boolean,
+    isUpdatingRules: Boolean = false,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onReinitEngine: () -> Unit,
     onUpdateEngine: () -> Unit,
+    onRefreshRules: () -> Unit = {},
     onCheckUpdates: (String, String) -> Unit
 ) {
     var githubRepoDraft by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
@@ -201,8 +207,46 @@ fun SettingsScreen(
                     )
                 }
 
+                val rulesSourceLabel = when (rulesStatus.source) {
+                    RulesSource.REMOTE -> "Remoto GitHub"
+                    RulesSource.CACHED -> "Caché local"
+                    RulesSource.BUNDLED -> "Respaldo integrado"
+                }
                 Text(
-                    text = "Si un sitio devuelve error 403, pulsa Actualizar yt-dlp para descargar la última versión del extractor directamente en tu teléfono.",
+                    text = "Reglas de extracción: v${rulesStatus.version} · ${rulesStatus.updatedAt} ($rulesSourceLabel)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedButton(
+                    onClick = onRefreshRules,
+                    enabled = !isUpdatingRules,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_refresh_rules_btn")
+                ) {
+                    if (isUpdatingRules) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = CrimsonCore
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Actualizando reglas…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Actualizar reglas remotas (JSON)")
+                    }
+                }
+
+                Text(
+                    text = "Si un sitio devuelve error 403 o cambia su reproductor, actualiza las reglas JSON desde GitHub o el motor yt-dlp sin reinstalar la app.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -238,6 +282,39 @@ fun SettingsScreen(
                                 selectedBorderColor = CrimsonCore
                             ),
                             modifier = Modifier.testTag("default_res_$res")
+                        )
+                    }
+                }
+
+                Text(
+                    text = stringResource(R.string.settings_default_audio_format),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        AudioCodecPreference.M4A to R.string.sheet_audio_m4a_chip,
+                        AudioCodecPreference.MP3 to R.string.sheet_audio_mp3_chip
+                    ).forEach { (codec, labelRes) ->
+                        val selected = settings.defaultAudioFormat == codec
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onUpdateSettings { it.copy(defaultAudioFormat = codec) } },
+                            label = { Text(stringResource(labelRes), style = MaterialTheme.typography.labelMedium) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = CrimsonCore,
+                                selectedLabelColor = Color.White,
+                                containerColor = ElevatedSlate
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = HairlineBorder,
+                                selectedBorderColor = CrimsonCore
+                            ),
+                            modifier = Modifier.testTag("default_audio_${codec.extension}")
                         )
                     }
                 }
@@ -354,9 +431,15 @@ fun SettingsScreen(
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = CrimsonCore
-                        )
+                        ),
+                        modifier = Modifier.testTag("settings_wifi_only_switch")
                     )
                 }
+                Text(
+                    text = stringResource(R.string.settings_wifi_only_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 

@@ -55,6 +55,8 @@ internal object YtDlpMediaInfoParser {
         val heights = sortedSetOf<Int>()
         val audioLanguages = linkedSetOf<String>()
         var hasAudioFormat = false
+        var hasFragmentedStreams = false
+        var hasProgressiveStreams = false
         for (index in 0 until formats.length()) {
             val format = formats.optJSONObject(index) ?: continue
             val videoCodec = stringValue(format, "vcodec")
@@ -66,6 +68,13 @@ internal object YtDlpMediaInfoParser {
             if (audioCodec != "none") hasAudioFormat = true
             if (audioCodec != "none" && language.isNotBlank() && language != "und") {
                 audioLanguages += language
+            }
+
+            val protocol = stringValue(format, "protocol").lowercase(Locale.ROOT)
+            if (isFragmentedProtocol(protocol)) {
+                hasFragmentedStreams = true
+            } else if (protocol == "http" || protocol == "https") {
+                hasProgressiveStreams = true
             }
         }
         if (heights.isEmpty() && !hasAudioFormat) {
@@ -101,8 +110,19 @@ internal object YtDlpMediaInfoParser {
             subtitles = (
                 subtitleOptions(json.optJSONObject("subtitles"), false) +
                     subtitleOptions(json.optJSONObject("automatic_captions"), true)
-                ).distinctBy { it.languageCode.lowercase(Locale.ROOT) }
+                ).distinctBy { it.languageCode.lowercase(Locale.ROOT) },
+            hasFragmentedStreams = hasFragmentedStreams,
+            hasProgressiveStreams = hasProgressiveStreams || !hasFragmentedStreams
         )
+    }
+
+    internal fun isFragmentedProtocol(protocol: String): Boolean {
+        val normalized = protocol.lowercase(Locale.ROOT)
+        return normalized.contains("m3u8") ||
+            normalized.contains("dash") ||
+            normalized.contains("hls") ||
+            normalized.contains("ism") ||
+            normalized.contains("f4m")
     }
 
     private fun channelName(json: JSONObject): String {

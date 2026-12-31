@@ -66,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.model.AudioCodecPreference
 import com.example.data.model.Availability
 import com.example.data.model.DownloadConfig
 import com.example.data.model.DownloadFormat
@@ -317,8 +318,15 @@ fun DownloadConfigSheet(
                     Text(stringResource(R.string.sheet_mode_video))
                 }
                 SegmentedButton(
-                    selected = config.format == DownloadFormat.AUDIO_MP3,
-                    onClick = { onConfigChange { it.copy(format = DownloadFormat.AUDIO_MP3) } },
+                    selected = config.format.isAudio,
+                    onClick = {
+                        val audioFmt = if (config.audioPreference == AudioCodecPreference.M4A) {
+                            DownloadFormat.AUDIO_M4A
+                        } else {
+                            DownloadFormat.AUDIO_MP3
+                        }
+                        onConfigChange { it.copy(format = audioFmt) }
+                    },
                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                     colors = SegmentedButtonDefaults.colors(
                         activeContainerColor = CrimsonContainer,
@@ -378,29 +386,38 @@ fun DownloadConfigSheet(
                             )
                         }
                     }
+                    Text(
+                        text = stringResource(R.string.sheet_video_mux_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = stringResource(R.string.sheet_bitrate),
+                        text = stringResource(R.string.sheet_audio_codec),
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        mediaInfo.availableBitrates.forEach { kbps ->
-                            val selected = config.audioBitrateKbps == kbps
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            AudioCodecPreference.M4A to R.string.sheet_audio_m4a_chip,
+                            AudioCodecPreference.MP3 to R.string.sheet_audio_mp3_chip
+                        ).forEach { (codec, labelRes) ->
+                            val selected = config.audioPreference == codec
                             FilterChip(
                                 selected = selected,
-                                onClick = { onConfigChange { it.copy(audioBitrateKbps = kbps) } },
-                                label = {
-                                    Text(
-                                        text = "$kbps kbps",
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
+                                onClick = {
+                                    val fmt = if (codec == AudioCodecPreference.M4A) {
+                                        DownloadFormat.AUDIO_M4A
+                                    } else {
+                                        DownloadFormat.AUDIO_MP3
+                                    }
+                                    onConfigChange {
+                                        it.copy(format = fmt, audioPreference = codec)
+                                    }
                                 },
+                                label = { Text(stringResource(labelRes), style = MaterialTheme.typography.labelMedium) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = CrimsonCore,
                                     selectedLabelColor = Color.White,
@@ -413,8 +430,52 @@ fun DownloadConfigSheet(
                                     borderColor = HairlineBorder,
                                     selectedBorderColor = CrimsonCore
                                 ),
-                                modifier = Modifier.testTag("bitrate_chip_$kbps")
+                                modifier = Modifier.testTag("audio_codec_${codec.extension}")
                             )
+                        }
+                    }
+                    if (config.audioPreference == AudioCodecPreference.M4A) {
+                        Text(
+                            text = stringResource(R.string.sheet_audio_m4a_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.sheet_bitrate),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            mediaInfo.availableBitrates.forEach { kbps ->
+                                val selected = config.audioBitrateKbps == kbps
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onConfigChange { it.copy(audioBitrateKbps = kbps) } },
+                                    label = {
+                                        Text(
+                                            text = "$kbps kbps",
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = CrimsonCore,
+                                        selectedLabelColor = Color.White,
+                                        containerColor = ElevatedSlate,
+                                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = selected,
+                                        borderColor = HairlineBorder,
+                                        selectedBorderColor = CrimsonCore
+                                    ),
+                                    modifier = Modifier.testTag("bitrate_chip_$kbps")
+                                )
+                            }
                         }
                     }
                 }
@@ -711,6 +772,7 @@ fun DownloadConfigSheet(
 
             val buttonLabel = when {
                 isPlaylist -> stringResource(R.string.sheet_download_playlist_btn, config.selectedPlaylistIds.size)
+                config.format == DownloadFormat.AUDIO_M4A -> stringResource(R.string.sheet_download_m4a_btn)
                 config.format == DownloadFormat.AUDIO_MP3 -> stringResource(R.string.sheet_download_mp3_btn, config.audioBitrateKbps)
                 else -> stringResource(R.string.sheet_download_btn)
             }

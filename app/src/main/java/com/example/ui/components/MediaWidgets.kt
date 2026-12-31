@@ -139,10 +139,11 @@ fun MediaTaskCard(
     onDelete: () -> Unit,
     onOpen: () -> Unit,
     onShare: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveStatusText: String? = null
 ) {
     val status = task.parsedStatus
-    val isAudio = task.parsedFormat == DownloadFormat.AUDIO_MP3
+    val isAudio = task.parsedFormat.isAudio
     val isActive = status == DownloadStatus.QUEUED ||
         status == DownloadStatus.ANALYZING ||
         status == DownloadStatus.DOWNLOADING ||
@@ -219,8 +220,13 @@ fun MediaTaskCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    val displayTitle = if (task.title.startsWith("Audio rápido") && !task.fileName.isNullOrBlank()) {
+                        task.fileName.substringBeforeLast('.').ifBlank { task.title }
+                    } else {
+                        task.title
+                    }
                     Text(
-                        text = task.title,
+                        text = displayTitle,
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 2,
@@ -263,9 +269,10 @@ fun MediaTaskCard(
 
             if (isActive) {
                 Spacer(modifier = Modifier.height(10.dp))
+                val displayHint = liveStatusText?.takeIf { it.isNotBlank() } ?: task.progressText
                 when (status) {
                     DownloadStatus.QUEUED -> Text(
-                        text = stringResource(R.string.download_queued_hint),
+                        text = displayHint ?: stringResource(R.string.download_queued_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -280,7 +287,7 @@ fun MediaTaskCard(
                                 trackColor = ElevatedSlate
                             )
                             Text(
-                                text = task.progressText ?: stringResource(
+                                text = displayHint ?: stringResource(
                                     if (status == DownloadStatus.ANALYZING) {
                                         R.string.download_preparing_hint
                                     } else {
@@ -313,9 +320,9 @@ fun MediaTaskCard(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
-                            if (!task.progressText.isNullOrBlank()) {
+                            if (!displayHint.isNullOrBlank()) {
                                 Text(
-                                    text = task.progressText,
+                                    text = displayHint,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

@@ -14,7 +14,16 @@ enum class Availability {
 
 enum class DownloadFormat {
     VIDEO_HD,
-    AUDIO_MP3
+    AUDIO_M4A,
+    AUDIO_MP3;
+
+    val isAudio: Boolean
+        get() = this == AUDIO_M4A || this == AUDIO_MP3
+}
+
+enum class AudioCodecPreference(val extension: String, val label: String) {
+    M4A("m4a", "M4A"),
+    MP3("mp3", "MP3")
 }
 
 enum class LiveCaptureMode {
@@ -71,7 +80,9 @@ data class MediaInfo(
     val audioTracks: List<AudioTrackOption> = DEFAULT_AUDIO_TRACKS,
     val subtitles: List<SubtitleOption> = DEFAULT_SUBTITLES,
     val playlistEntries: List<PlaylistEntry> = emptyList(),
-    val membersOnlyReason: String? = null
+    val membersOnlyReason: String? = null,
+    val hasFragmentedStreams: Boolean = false,
+    val hasProgressiveStreams: Boolean = true
 ) {
     companion object {
         val DEFAULT_RESOLUTIONS = listOf("360p", "480p", "720p", "1080p", "1440p", "2160p")
@@ -90,6 +101,7 @@ data class MediaInfo(
 
 data class DownloadConfig(
     val format: DownloadFormat = DownloadFormat.VIDEO_HD,
+    val audioPreference: AudioCodecPreference = AudioCodecPreference.M4A,
     val resolution: String = "720p",
     val audioBitrateKbps: Int = 320,
     val includeSubtitles: Boolean = false,
@@ -102,6 +114,7 @@ data class DownloadConfig(
 
 data class AppSettings(
     val defaultResolution: String = "720p",
+    val defaultAudioFormat: AudioCodecPreference = AudioCodecPreference.M4A,
     val defaultAudioBitrateKbps: Int = 320,
     val defaultSubtitlesEnabled: Boolean = false,
     val defaultSubtitleLanguage: String = "es",
@@ -110,6 +123,18 @@ data class AppSettings(
     val wifiOnly: Boolean = true,
     val githubRepo: String = "",
     val githubToken: String = ""
+)
+
+enum class RulesSource {
+    BUNDLED,
+    CACHED,
+    REMOTE
+}
+
+data class ExtractionRulesStatus(
+    val version: Int = 1,
+    val updatedAt: String = "integrado",
+    val source: RulesSource = RulesSource.BUNDLED
 )
 
 sealed class EngineStatus {

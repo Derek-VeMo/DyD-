@@ -69,7 +69,8 @@ fun HomeScreen(
     onRetryTask: (Long) -> Unit,
     onDeleteTask: (Long) -> Unit,
     onOpenTask: (DownloadTaskEntity) -> Unit,
-    onShareTask: (DownloadTaskEntity) -> Unit
+    onShareTask: (DownloadTaskEntity) -> Unit,
+    liveProgressInfo: Map<Long, String> = emptyMap()
 ) {
     val clipboard = LocalClipboardManager.current
 
@@ -242,7 +243,7 @@ fun HomeScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("MP3", style = MaterialTheme.typography.labelLarge)
+                            Text("Audio", style = MaterialTheme.typography.labelLarge)
                         }
                     }
                 }
@@ -337,7 +338,8 @@ fun HomeScreen(
                     onRetry = { onRetryTask(task.id) },
                     onDelete = { onDeleteTask(task.id) },
                     onOpen = { onOpenTask(task) },
-                    onShare = { onShareTask(task) }
+                    onShare = { onShareTask(task) },
+                    liveStatusText = liveProgressInfo[task.id]
                 )
             }
         }

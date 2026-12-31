@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-31",
+  "youtubeClients": [
+    "android,web",
+    "ios,mweb",
+    "tv,web_safari"
+  ],
+  "aria2cEnabled": true,
+  "aria2cConnections": 8,
+  "aria2cMinSplitSize": "1M",
+  "concurrentFragments": 8,
+  "httpChunkSize": "10M",
+  "hlsNativeDownloader": true,
+  "socketTimeoutSeconds": 12,
+  "retries": 2,
+  "fragmentRetries": 3,
+  "enableRemoteEjsOnChallenge": true,
+  "defaultAudioPreferM4a": true,
+  "noCheckCertificates": false,
+  "perHostOverrides": {
+    "youtube.com": {
+      "preferStreamCopyMp4": true,
+      "disableAria2c": false
+    },
+    "youtu.be": {
+      "preferStreamCopyMp4": true,
+      "disableAria2c": false
+    },
+    "tiktok.com": {
+      "disableAria2c": true
+    },
+    "instagram.com": {
+      "disableAria2c": true
+    },
+    "x.com": {
+      "disableAria2c": true
+    },
+    "twitter.com": {
+      "disableAria2c": true
+    }
+  }
+}

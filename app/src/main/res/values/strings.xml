@@ -16,9 +16,10 @@
     <string name="url_input_placeholder">Pega un enlace de video, lista o directo…</string>
     <string name="url_paste_action">Pegar</string>
     <string name="url_analyze_action">Analizar enlace</string>
-    <string name="quick_mp3_fab">Extraer MP3</string>
-    <string name="quick_mp3_title">Extracción rápida a MP3</string>
-    <string name="quick_mp3_subtitle">Preconfigurado en %1$d kbps de alta calidad</string>
+    <string name="quick_mp3_fab">Audio rápido</string>
+    <string name="quick_mp3_title">Extracción rápida de audio</string>
+    <string name="quick_mp3_subtitle_m4a">M4A sin recodificar · se encola al instante</string>
+    <string name="quick_mp3_subtitle">MP3 en %1$d kbps · se encola al instante</string>
     <string name="quick_mp3_submit">Extraer audio ahora</string>
     <string name="server_status_online">Servidor conectado</string>
     <string name="server_status_offline">Modo vista previa (oEmbed)</string>
@@ -61,7 +62,13 @@
     <string name="sheet_preview_only_notice">Vista previa cargada mediante YouTube oEmbed. Configura tu servidor backend en Ajustes para procesar y descargar el archivo real.</string>
     <string name="sheet_download_btn">Añadir a la cola</string>
     <string name="sheet_download_playlist_btn">Encolar %1$d disponibles</string>
+    <string name="sheet_download_m4a_btn">Extraer M4A rápido</string>
     <string name="sheet_download_mp3_btn">Extraer MP3 (%1$d kbps)</string>
+    <string name="sheet_audio_codec">Formato de audio</string>
+    <string name="sheet_audio_m4a_chip">M4A (Rápido)</string>
+    <string name="sheet_audio_mp3_chip">MP3</string>
+    <string name="sheet_audio_m4a_hint">Copia la pista de audio sin recodificar: inicia y termina mucho más rápido.</string>
+    <string name="sheet_video_mux_hint">En 1080p o más, une video y audio en MP4 con FFmpeg sin recodificar cuando hay H.264/AAC.</string>
 
     <!-- Queue & Library -->
     <string name="queue_title">Cola de descargas</string>
@@ -74,7 +81,7 @@
     <string name="library_title">Biblioteca</string>
     <string name="library_filter_all">Todo</string>
     <string name="library_filter_video">Videos</string>
-    <string name="library_filter_audio">Audio MP3</string>
+    <string name="library_filter_audio">Audio</string>
     <string name="empty_library_title">Tu biblioteca está vacía</string>
     <string name="empty_library_desc">Aquí encontrarás los videos HD y MP3 completados para abrir o compartir.</string>
 
@@ -108,6 +115,7 @@
     <string name="settings_title">Ajustes</string>
     <string name="settings_section_defaults">Calidad predeterminada</string>
     <string name="settings_default_resolution">Resolución de video por defecto</string>
+    <string name="settings_default_audio_format">Formato de audio por defecto</string>
     <string name="settings_default_bitrate">Bitrate MP3 por defecto</string>
     <string name="settings_parallel_downloads">Descargas simultáneas</string>
     <string name="settings_parallel_downloads_option">%1$d a la vez</string>
@@ -116,6 +124,7 @@
     <string name="settings_subtitle_lang">Idioma de subtítulos</string>
     <string name="settings_audio_lang">Idioma de audio preferido</string>
     <string name="settings_wifi_only">Descargar solo con Wi-Fi</string>
+    <string name="settings_wifi_only_hint">WorkManager espera automáticamente hasta detectar Wi-Fi antes de iniciar o reanudar.</string>
     <string name="settings_section_server">Servidor de extracción</string>
     <string name="settings_server_url">URL del servidor backend</string>
     <string name="settings_server_url_hint">Ej. https://mi-servidor.dominio o http://192.168.1.50:8080</string>

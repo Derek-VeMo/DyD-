@@ -34,12 +34,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.model.AudioCodecPreference
 import com.example.ui.theme.CrimsonCore
 import com.example.ui.theme.ElevatedSlate
 import com.example.ui.theme.HairlineBorder
 
 @Composable
 fun QuickMp3Dialog(
+    defaultAudioFormat: AudioCodecPreference = AudioCodecPreference.M4A,
     defaultBitrateKbps: Int,
     initialUrl: String,
     onExtract: (String) -> Unit,
@@ -69,7 +71,11 @@ fun QuickMp3Dialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = stringResource(R.string.quick_mp3_subtitle, defaultBitrateKbps),
+                    text = if (defaultAudioFormat == AudioCodecPreference.M4A) {
+                        stringResource(R.string.quick_mp3_subtitle_m4a)
+                    } else {
+                        stringResource(R.string.quick_mp3_subtitle, defaultBitrateKbps)
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
