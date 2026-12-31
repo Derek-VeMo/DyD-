@@ -33,6 +33,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,8 +43,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import androidx.core.content.FileProvider
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -58,9 +58,13 @@ class MediaRepository(
 ) {
     private val initMutex = Mutex()
     private val updateMutex = Mutex()
-    private val downloadSemaphore = Semaphore(2)
+    private val downloadSlotsMutex = Mutex()
+    private val downloadSlotsChanged = MutableStateFlow(0L)
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeTaskIds = ConcurrentHashMap.newKeySet<Long>()
+    private var activeDownloadCount = 0
+    @Volatile
+    private var maxConcurrentDownloads = 1
 
     private val autoUpdatedThisSession = AtomicBoolean(false)
 
@@ -291,6 +295,37 @@ class MediaRepository(
 
     suspend fun enqueueTasks(tasks: List<DownloadTaskEntity>): List<Long> = taskDao.insertAll(tasks)
 
+    fun setMaxConcurrentDownloads(limit: Int) {
+        maxConcurrentDownloads = limit.coerceIn(1, 3)
+        downloadSlotsChanged.update { it + 1 }
+    }
+
+    private suspend fun <T> withDownloadSlot(block: suspend () -> T): T {
+        while (true) {
+            var acquired = false
+            var observedVersion = 0L
+            downloadSlotsMutex.withLock {
+                if (activeDownloadCount < maxConcurrentDownloads) {
+                    activeDownloadCount++
+                    acquired = true
+                } else {
+                    observedVersion = downloadSlotsChanged.value
+                }
+            }
+            if (acquired) break
+            downloadSlotsChanged.first { it != observedVersion }
+        }
+
+        try {
+            return block()
+        } finally {
+            downloadSlotsMutex.withLock {
+                activeDownloadCount--
+                downloadSlotsChanged.update { it + 1 }
+            }
+        }
+    }
+
     suspend fun processDownloadJob(taskId: Long, settings: AppSettings) {
         if (!activeTaskIds.add(taskId)) return
         try {
@@ -301,10 +336,10 @@ class MediaRepository(
     }
 
     private suspend fun processDownloadJobLocked(taskId: Long, settings: AppSettings) = withContext(Dispatchers.IO) {
-        downloadSemaphore.withPermit {
-        val task = taskDao.getById(taskId) ?: return@withContext
+        withDownloadSlot {
+        val task = taskDao.getById(taskId) ?: return@withDownloadSlot
         if (task.parsedStatus == DownloadStatus.MEMBERS_ONLY || task.parsedStatus == DownloadStatus.CANCELLED) {
-            return@withContext
+            return@withDownloadSlot
         }
 
         taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 2, null)
@@ -314,7 +349,7 @@ class MediaRepository(
             val err = (_engineStatus.value as? EngineStatus.Error)?.message
                 ?: "No se pudo inicializar el motor integrado."
             taskDao.updateStateIfActive(taskId, DownloadStatus.FAILED.name, 0, err)
-            return@withContext
+            return@withDownloadSlot
         }
 
         val processId = "pulso_task_$taskId"
@@ -340,10 +375,11 @@ class MediaRepository(
         val qjsPath = findQuickJsBinaryPath()
         val isLiveTask = task.parsedMediaKind == MediaKind.LIVE
         var disableJsRuntimeFlags = false
-        var disableRemoteComponents = false
+        var disableRemoteComponents = true
         var disableAria2c = !aria2cAvailable || isLiveTask
+        var retriedDnsFailure = false
 
-        // Multi-strategy fallback: QuickJS + EJS default -> android/web -> ios/mweb -> tv/web_embedded -> unconstrained raw fallback
+        // Start without remote EJS downloads; enable them only if the first client hits a JS challenge.
         val strategies = listOf(
             DownloadStrategy(
                 extractorArgs = null,
@@ -383,7 +419,7 @@ class MediaRepository(
             val latestBeforeAttempt = taskDao.getById(taskId)
             if (latestBeforeAttempt == null || latestBeforeAttempt.parsedStatus == DownloadStatus.CANCELLED) {
                 workDir.deleteRecursively()
-                return@withContext
+                return@withDownloadSlot
             }
 
             // Keep partial files so yt-dlp can resume interrupted fragments.
@@ -433,7 +469,7 @@ class MediaRepository(
                 val latestAfter = taskDao.getById(taskId)
                 if (latestAfter == null || latestAfter.parsedStatus == DownloadStatus.CANCELLED) {
                     workDir.deleteRecursively()
-                    return@withContext
+                    return@withDownloadSlot
                 }
 
                 val producedFiles = workDir.listFiles()?.filter { it.isFile }.orEmpty()
@@ -466,12 +502,12 @@ class MediaRepository(
                 }
 
                 workDir.deleteRecursively()
-                return@withContext
+                return@withDownloadSlot
             } catch (err: Throwable) {
                 val latestOnErr = taskDao.getById(taskId)
                 if (latestOnErr == null || latestOnErr.parsedStatus == DownloadStatus.CANCELLED) {
                     workDir.deleteRecursively()
-                    return@withContext
+                    return@withDownloadSlot
                 }
 
                 val msg = err.localizedMessage ?: err.message ?: "Error al procesar la descarga."
@@ -485,7 +521,7 @@ class MediaRepository(
                         0,
                         "YouTube requiere una membresía activa para descargar este contenido."
                     )
-                    return@withContext
+                    return@withDownloadSlot
                 }
 
                 if (isPrivateOrUnavailableError(msg)) {
@@ -496,7 +532,14 @@ class MediaRepository(
                         0,
                         "Este video es privado o no está disponible."
                     )
-                    return@withContext
+                    return@withDownloadSlot
+                }
+
+                if (isDnsResolutionError(msg)) {
+                    if (retriedDnsFailure) break
+                    retriedDnsFailure = true
+                    disableAria2c = true
+                    continue
                 }
 
                 if (isUnknownOptionError(msg)) {
@@ -539,12 +582,8 @@ class MediaRepository(
                             disableAria2c = true
                         }
                     }
-                    if (autoUpdatedThisSession.compareAndSet(false, true)) {
-                        taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 4, null)
-                        val updateResult = updateEngineBinary(forceNightly = true)
-                        if (updateResult.isFailure) {
-                            autoUpdatedThisSession.set(false)
-                        }
+                    if (isJsChallengeError(msg) || isForbidden) {
+                        disableRemoteComponents = false
                     }
                     // Continue loop to next client/format fallback strategy
                     continue
@@ -557,6 +596,8 @@ class MediaRepository(
 
         workDir.deleteRecursively()
         val finalMsg = when {
+            lastError != null && isDnsResolutionError(lastError) ->
+                "No se pudo resolver la dirección del servidor de descarga (DNS). Verifica tu conexión o el DNS privado e inténtalo de nuevo."
             lastError != null && isHttp403Error(lastError) ->
                 "YouTube devolvió HTTP 403. Ve a Ajustes → Actualizar yt-dlp e inténtalo de nuevo."
             lastError != null && isFormatNotAvailableError(lastError) ->
@@ -806,6 +847,16 @@ class MediaRepository(
         return lowered.contains("aria2c") ||
             lowered.contains("external downloader") ||
             lowered.contains("libaria2c")
+    }
+
+    private fun isDnsResolutionError(message: String): Boolean {
+        val lowered = message.lowercase(Locale.ROOT)
+        return lowered.contains("no address associated with hostname") ||
+            lowered.contains("temporary failure in name resolution") ||
+            lowered.contains("name or service not known") ||
+            lowered.contains("failed to resolve") ||
+            lowered.contains("getaddrinfo failed") ||
+            lowered.contains("nodename nor servname")
     }
 
     private fun isJsChallengeError(message: String): Boolean {

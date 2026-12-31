@@ -102,6 +102,9 @@
     <string name="settings_section_defaults">Calidad predeterminada</string>
     <string name="settings_default_resolution">Resolución de video por defecto</string>
     <string name="settings_default_bitrate">Bitrate MP3 por defecto</string>
+    <string name="settings_parallel_downloads">Descargas simultáneas</string>
+    <string name="settings_parallel_downloads_option">%1$d a la vez</string>
+    <string name="settings_parallel_downloads_hint">1 es lo más ligero para el teléfono. El límite se aplica a toda la cola.</string>
     <string name="settings_default_subtitles">Activar subtítulos automáticamente</string>
     <string name="settings_subtitle_lang">Idioma de subtítulos</string>
     <string name="settings_audio_lang">Idioma de audio preferido</string>

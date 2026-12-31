@@ -36,7 +36,7 @@ interface DownloadTaskDao {
     )
 
     @Query(
-        "UPDATE download_tasks SET status = :status, progress = :progress, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+        "UPDATE download_tasks SET status = :status, progress = MAX(progress, :progress), errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('ANALYZING', 'DOWNLOADING', 'CONVERTING')"
     )
     suspend fun updateProgressIfActive(
         id: Long,
@@ -72,7 +72,7 @@ interface DownloadTaskDao {
     ): Int
 
     @Query(
-        "UPDATE download_tasks SET status = :status, progress = :progress, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+        "UPDATE download_tasks SET status = :status, progress = CASE WHEN :status IN ('ANALYZING', 'DOWNLOADING', 'CONVERTING') THEN MAX(progress, :progress) ELSE :progress END, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
     )
     suspend fun updateStateIfActive(
         id: Long,

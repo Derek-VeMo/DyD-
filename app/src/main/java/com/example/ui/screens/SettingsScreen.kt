@@ -272,6 +272,48 @@ fun SettingsScreen(
                     }
                 }
 
+                Text(
+                    text = stringResource(R.string.settings_parallel_downloads),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    (1..3).forEach { count ->
+                        val selected = settings.maxConcurrentDownloads == count
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                onUpdateSettings { it.copy(maxConcurrentDownloads = count) }
+                            },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.settings_parallel_downloads_option, count),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = CrimsonCore,
+                                selectedLabelColor = Color.White,
+                                containerColor = ElevatedSlate
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = HairlineBorder,
+                                selectedBorderColor = CrimsonCore
+                            ),
+                            modifier = Modifier.testTag("parallel_downloads_$count")
+                        )
+                    }
+                }
+                Text(
+                    text = stringResource(R.string.settings_parallel_downloads_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,

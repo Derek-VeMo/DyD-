@@ -105,6 +105,7 @@ data class AppSettings(
     val defaultSubtitlesEnabled: Boolean = false,
     val defaultSubtitleLanguage: String = "es",
     val preferredAudioLanguage: String = "orig",
+    val maxConcurrentDownloads: Int = 1,
     val wifiOnly: Boolean = true,
     val githubRepo: String = "",
     val githubToken: String = ""

@@ -23,6 +23,7 @@ class SettingsDataStore(private val context: Context) {
         val DEFAULT_SUBTITLES = booleanPreferencesKey("default_subtitles")
         val DEFAULT_SUB_LANG = stringPreferencesKey("default_sub_lang")
         val PREFERRED_AUDIO_LANG = stringPreferencesKey("preferred_audio_lang")
+        val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
         val GITHUB_REPO = stringPreferencesKey("github_repo")
         val GITHUB_TOKEN = stringPreferencesKey("github_token")
@@ -35,6 +36,7 @@ class SettingsDataStore(private val context: Context) {
             defaultSubtitlesEnabled = prefs[Keys.DEFAULT_SUBTITLES] ?: false,
             defaultSubtitleLanguage = prefs[Keys.DEFAULT_SUB_LANG] ?: "es",
             preferredAudioLanguage = prefs[Keys.PREFERRED_AUDIO_LANG] ?: "orig",
+            maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 1).coerceIn(1, 3),
             wifiOnly = prefs[Keys.WIFI_ONLY] ?: true,
             githubRepo = prefs[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
             githubToken = prefs[Keys.GITHUB_TOKEN] ?: ""
@@ -49,6 +51,7 @@ class SettingsDataStore(private val context: Context) {
                 defaultSubtitlesEnabled = prefs[Keys.DEFAULT_SUBTITLES] ?: false,
                 defaultSubtitleLanguage = prefs[Keys.DEFAULT_SUB_LANG] ?: "es",
                 preferredAudioLanguage = prefs[Keys.PREFERRED_AUDIO_LANG] ?: "orig",
+                maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 1).coerceIn(1, 3),
                 wifiOnly = prefs[Keys.WIFI_ONLY] ?: true,
                 githubRepo = prefs[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
                 githubToken = prefs[Keys.GITHUB_TOKEN] ?: ""
@@ -59,6 +62,7 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.DEFAULT_SUBTITLES] = updated.defaultSubtitlesEnabled
             prefs[Keys.DEFAULT_SUB_LANG] = updated.defaultSubtitleLanguage
             prefs[Keys.PREFERRED_AUDIO_LANG] = updated.preferredAudioLanguage
+            prefs[Keys.MAX_CONCURRENT_DOWNLOADS] = updated.maxConcurrentDownloads.coerceIn(1, 3)
             prefs[Keys.WIFI_ONLY] = updated.wifiOnly
             prefs[Keys.GITHUB_REPO] = updated.githubRepo.trim().trim('/')
             prefs[Keys.GITHUB_TOKEN] = updated.githubToken.trim()

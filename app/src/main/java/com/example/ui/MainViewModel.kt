@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -81,6 +82,14 @@ class MainViewModel(
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val events: SharedFlow<String> = _events.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            settingsDataStore.settingsFlow.collect { currentSettings ->
+                repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
+            }
+        }
+    }
 
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
@@ -190,6 +199,7 @@ class MainViewModel(
             try {
                 _isAnalyzing.value = true
                 val currentSettings = settingsDataStore.settingsFlow.first()
+                repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
                 val info = repository.fetchMediaInfo(extracted, currentSettings).getOrNull()
                 _isAnalyzing.value = false
                 if (info == null) {
@@ -243,6 +253,7 @@ class MainViewModel(
         viewModelScope.launch {
             try {
                 val currentSettings = settingsDataStore.settingsFlow.first()
+                repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
                 val trackLabel = info.audioTracks.firstOrNull { it.id == config.audioTrackId }?.languageCode
                     ?.takeUnless { it == "orig" } ?: "Audio original"
                 val qualityLabel = if (config.format == DownloadFormat.AUDIO_MP3) {
@@ -337,6 +348,7 @@ class MainViewModel(
     fun retryTask(taskId: Long) {
         viewModelScope.launch {
             val currentSettings = settingsDataStore.settingsFlow.first()
+            repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
             if (repository.resetForRetry(taskId)) {
                 repository.processDownloadJob(taskId, currentSettings)
             }
@@ -348,7 +360,12 @@ class MainViewModel(
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        viewModelScope.launch { settingsDataStore.updateSettings(transform) }
+        viewModelScope.launch {
+            settingsDataStore.updateSettings(transform)
+            repository.setMaxConcurrentDownloads(
+                settingsDataStore.settingsFlow.first().maxConcurrentDownloads
+            )
+        }
     }
 
     fun checkForUpdates(repoOverride: String? = null, tokenOverride: String? = null) {
