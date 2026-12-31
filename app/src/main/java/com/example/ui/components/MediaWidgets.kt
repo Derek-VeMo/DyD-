@@ -257,24 +257,66 @@ fun MediaTaskCard(
 
             if (isActive) {
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    LinearProgressIndicator(
-                        progress = { (task.progress.coerceIn(0, 100)) / 100f },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = CrimsonCore,
-                        trackColor = ElevatedSlate
+                when (status) {
+                    DownloadStatus.QUEUED -> Text(
+                        text = stringResource(R.string.download_queued_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Text(
-                        text = "${task.progress}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    DownloadStatus.ANALYZING, DownloadStatus.CONVERTING -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = CrimsonCore,
+                                trackColor = ElevatedSlate
+                            )
+                            Text(
+                                text = task.progressText ?: stringResource(
+                                    if (status == DownloadStatus.ANALYZING) {
+                                        R.string.download_preparing_hint
+                                    } else {
+                                        R.string.download_converting_hint
+                                    }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    DownloadStatus.DOWNLOADING -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                LinearProgressIndicator(
+                                    progress = { task.progress.coerceIn(0, 100) / 100f },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                    color = CrimsonCore,
+                                    trackColor = ElevatedSlate
+                                )
+                                Text(
+                                    text = "${task.progress.coerceIn(0, 100)}%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            if (!task.progressText.isNullOrBlank()) {
+                                Text(
+                                    text = task.progressText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    else -> Unit
                 }
             }
 

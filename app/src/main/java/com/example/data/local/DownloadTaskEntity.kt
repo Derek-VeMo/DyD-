@@ -22,6 +22,7 @@ data class DownloadTaskEntity(
     val liveModeLabel: String? = null,
     val status: String = DownloadStatus.QUEUED.name,
     val progress: Int = 0,
+    val progressText: String? = null,
     val sizeBytes: Long = 0L,
     val remoteJobId: String? = null,
     val localUri: String? = null,

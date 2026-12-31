@@ -15,6 +15,11 @@ interface DownloadTaskDao {
     @Query("SELECT * FROM download_tasks WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): DownloadTaskEntity?
 
+    @Query(
+        "SELECT id FROM download_tasks WHERE status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+    )
+    suspend fun getActiveTaskIds(): List<Long>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(task: DownloadTaskEntity): Long
 
@@ -36,12 +41,13 @@ interface DownloadTaskDao {
     )
 
     @Query(
-        "UPDATE download_tasks SET status = :status, progress = MAX(progress, :progress), errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+        "UPDATE download_tasks SET status = :status, progress = MAX(progress, :progress), progressText = :progressText, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('ANALYZING', 'DOWNLOADING', 'CONVERTING')"
     )
     suspend fun updateProgressIfActive(
         id: Long,
         status: String,
         progress: Int,
+        progressText: String? = null,
         updatedAt: Long = System.currentTimeMillis()
     )
 
@@ -59,7 +65,7 @@ interface DownloadTaskDao {
     )
 
     @Query(
-        "UPDATE download_tasks SET status = :status, progress = 100, localUri = :localUri, mimeType = :mimeType, fileName = :fileName, sizeBytes = :sizeBytes, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+        "UPDATE download_tasks SET status = :status, progress = 100, progressText = NULL, localUri = :localUri, mimeType = :mimeType, fileName = :fileName, sizeBytes = :sizeBytes, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
     )
     suspend fun markCompletedIfActive(
         id: Long,
@@ -72,13 +78,23 @@ interface DownloadTaskDao {
     ): Int
 
     @Query(
-        "UPDATE download_tasks SET status = :status, progress = CASE WHEN :status IN ('ANALYZING', 'DOWNLOADING', 'CONVERTING') THEN MAX(progress, :progress) ELSE :progress END, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+        "UPDATE download_tasks SET status = :status, progress = :progress, progressText = :progressText, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
     )
     suspend fun updateStateIfActive(
         id: Long,
         status: String,
         progress: Int,
         errorMessage: String? = null,
+        progressText: String? = null,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        "UPDATE download_tasks SET status = 'ANALYZING', progress = 0, progressText = :progressText, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+    )
+    suspend fun resetProgressForAttempt(
+        id: Long,
+        progressText: String,
         updatedAt: Long = System.currentTimeMillis()
     )
 
@@ -90,7 +106,7 @@ interface DownloadTaskDao {
     )
 
     @Query(
-        "UPDATE download_tasks SET status = 'CANCELLED', progress = 0, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
+        "UPDATE download_tasks SET status = 'CANCELLED', progress = 0, progressText = NULL, errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id AND status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING')"
     )
     suspend fun updateCancelledIfActive(
         id: Long,
@@ -98,9 +114,9 @@ interface DownloadTaskDao {
     )
 
     @Query(
-        "UPDATE download_tasks SET status = 'QUEUED', progress = 0, errorMessage = NULL, localUri = NULL, mimeType = NULL, fileName = NULL, sizeBytes = 0, updatedAt = :updatedAt WHERE id = :id AND status = 'CANCELLED'"
+        "UPDATE download_tasks SET status = 'QUEUED', progress = 0, progressText = NULL, errorMessage = NULL, localUri = NULL, mimeType = NULL, fileName = NULL, sizeBytes = 0, updatedAt = :updatedAt WHERE id = :id AND status IN ('CANCELLED', 'FAILED')"
     )
-    suspend fun resetCancelledForRetry(
+    suspend fun resetForRetry(
         id: Long,
         updatedAt: Long = System.currentTimeMillis()
     ): Int

@@ -16,7 +16,8 @@ Descarga siempre la última versión desde este enlace:
 - **Calidad configurable:** Video HD hasta 4K (`720p` por defecto), subtítulos y selección de pista de audio doblado.
 - **Listas de reproducción:** Selección individual o por lotes de videos disponibles.
 - **Transmisiones en vivo:** Captura configurable desde el inicio (DVR) o desde el momento actual.
-- **Cola y biblioteca local:** Seguimiento de progreso estable, cancelación, reintento y acceso rápido a tus archivos en `Descargas/PulsoMedia`. Elige procesar de una a tres descargas en paralelo desde Ajustes; una es la opción predeterminada para reducir el uso de recursos.
+- **Cola y biblioteca local:** Las descargas esperan en orden FIFO según el límite de concurrencia elegido. La tarjeta muestra el porcentaje recibido de yt-dlp, velocidad y ETA cuando están disponibles, además de estados separados de preparación y conversión. Incluye cancelación, reintento y acceso rápido a tus archivos en `Descargas/PulsoMedia`.
+- **Diagnóstico de red:** Los errores DNS se reintentan de forma acotada y distinguen entre falta de conexión validada y problemas del DNS privado, VPN o bloqueadores. Las descargas siguen siendo locales: la app no usa un proxy ni un DNS externo para eludir la configuración del dispositivo.
 - **Actualizaciones integradas:** Comprueba e instala nuevas versiones directamente desde Ajustes.
 
 ## Instalación y actualización
