@@ -39,14 +39,14 @@ data class ExtractionRules(
     val updatedAt: String = "integrado",
     val innertubeEnabled: Boolean = true,
     val innertubeClients: List<InnerTubeClientProfile> = DEFAULT_INNERTUBE_CLIENTS,
-    val rangeChunkSizeMb: Int = 3,
-    val rangeConnectionsPerTrack: Int = 3,
+    val rangeChunkSizeMb: Int = 2,
+    val rangeConnectionsPerTrack: Int = 5,
     val lookaheadCount: Int = 3,
     val youtubeClients: List<String> = listOf("default", "web_embedded,web,tv"),
     val aria2cEnabled: Boolean = true,
     val aria2cConnections: Int = 4,
     val aria2cMinSplitSize: String = "2M",
-    val concurrentFragments: Int = 2,
+    val concurrentFragments: Int = 4,
     val httpChunkSize: String = "2M",
     val hlsNativeDownloader: Boolean = true,
     val socketTimeoutSeconds: Int = 10,
@@ -74,7 +74,7 @@ data class ExtractionRules(
     }
 
     companion object {
-        const val CURRENT_VERSION = 3
+        const val CURRENT_VERSION = 4
 
         val DEFAULT_INNERTUBE_CLIENTS = listOf(
             InnerTubeClientProfile(
@@ -152,14 +152,14 @@ internal object ExtractionRulesParser {
             updatedAt = updatedAt,
             innertubeEnabled = json.optBoolean("innertubeEnabled", true),
             innertubeClients = innertubeClients,
-            rangeChunkSizeMb = json.optInt("rangeChunkSizeMb", 3).coerceIn(1, 10),
-            rangeConnectionsPerTrack = json.optInt("rangeConnectionsPerTrack", 3).coerceIn(1, 4),
+            rangeChunkSizeMb = json.optInt("rangeChunkSizeMb", 2).coerceIn(1, 10),
+            rangeConnectionsPerTrack = json.optInt("rangeConnectionsPerTrack", 5).coerceIn(1, 6),
             lookaheadCount = json.optInt("lookaheadCount", 3).coerceIn(1, 5),
             youtubeClients = clients,
             aria2cEnabled = json.optBoolean("aria2cEnabled", true),
             aria2cConnections = json.optInt("aria2cConnections", 4).coerceIn(1, 8),
             aria2cMinSplitSize = if (splitSizePattern.matches(rawSplitSize)) rawSplitSize else "2M",
-            concurrentFragments = json.optInt("concurrentFragments", 2).coerceIn(1, 8),
+            concurrentFragments = json.optInt("concurrentFragments", 4).coerceIn(1, 8),
             httpChunkSize = if (splitSizePattern.matches(rawChunkSize)) rawChunkSize else "2M",
             hlsNativeDownloader = json.optBoolean("hlsNativeDownloader", true),
             socketTimeoutSeconds = json.optInt("socketTimeoutSeconds", 10).coerceIn(5, 30),

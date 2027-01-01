@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "updatedAt": "2026-12-31",
   "innertubeEnabled": true,
   "innertubeClients": [
@@ -31,8 +31,8 @@
       "staggerMs": 250
     }
   ],
-  "rangeChunkSizeMb": 3,
-  "rangeConnectionsPerTrack": 3,
+  "rangeChunkSizeMb": 2,
+  "rangeConnectionsPerTrack": 5,
   "lookaheadCount": 3,
   "youtubeClients": [
     "default",
@@ -41,7 +41,7 @@
   "aria2cEnabled": true,
   "aria2cConnections": 4,
   "aria2cMinSplitSize": "2M",
-  "concurrentFragments": 2,
+  "concurrentFragments": 4,
   "httpChunkSize": "2M",
   "hlsNativeDownloader": true,
   "socketTimeoutSeconds": 10,

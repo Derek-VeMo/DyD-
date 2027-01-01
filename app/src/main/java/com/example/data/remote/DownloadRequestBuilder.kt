@@ -182,7 +182,7 @@ internal object DownloadRequestBuilder {
                 if (!strategy.forceMp4Merge) {
                     addOption("--http-chunk-size", rules.httpChunkSize)
                 }
-                addOption("--buffer-size", "128K")
+                addOption("--buffer-size", "256K")
             }
 
             if (strategy.useQuickJs && !qjsPath.isNullOrBlank()) {

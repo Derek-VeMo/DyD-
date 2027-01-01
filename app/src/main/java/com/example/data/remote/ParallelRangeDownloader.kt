@@ -8,8 +8,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
@@ -25,6 +23,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class Http403Exception(message: String) : IOException(message)
@@ -32,15 +31,15 @@ class Http403Exception(message: String) : IOException(message)
 class InsufficientStorageException(message: String) : IOException(message)
 
 /**
- * High-speed HTTP Range downloader backed by the shared HTTP/2 OkHttpClient.
+ * High-speed HTTP Range downloader backed by dedicated HTTP/1.1 OkHttp sockets.
  *
  * Key characteristics:
  * - Zero extra HEAD probe (uses InnerTube contentLength or Content-Range from chunk 0).
  * - Checks free disk space via StatFs before RandomAccessFile.setLength preallocation.
- * - Direct positional writes with FileChannel and 128 KB buffers.
- * - Concurrent video + audio track downloads feeding a single combined progress tracker.
+ * - Direct positional writes with FileChannel and 256 KB buffers.
+ * - Adaptive chunk sizing and concurrent video + audio track downloads feeding a single tracker.
  * - Persists completed chunk indices (.chunks) so pause/resume skips finished chunks.
- * - Automatically downgrades to linear single-connection on HTTP 200 or 403 throttling.
+ * - Automatically steps down concurrency or downgrades to linear on HTTP 200 or 403 throttling.
  */
 class ParallelRangeDownloader(
     private val httpClientProvider: (socketTimeoutSeconds: Int) -> OkHttpClient = {
@@ -48,7 +47,7 @@ class ParallelRangeDownloader(
     }
 ) {
     private companion object {
-        const val BUFFER_SIZE = 128 * 1024
+        const val BUFFER_SIZE = 256 * 1024
         const val FREE_SPACE_MARGIN_BYTES = 20L * 1024L * 1024L
         const val PROGRESS_REPORT_INTERVAL_MS = 350L
     }
@@ -117,7 +116,7 @@ class ParallelRangeDownloader(
                         finalFile = audioTarget!!,
                         stateFile = stateFile,
                         chunkSizeBytes = chunkSizeBytes,
-                        maxConnections = connectionsPerTrack.coerceAtMost(2),
+                        maxConnections = connectionsPerTrack.coerceAtMost(3),
                         tracker = tracker,
                         emitProgress = emitProgress
                     )
@@ -220,7 +219,13 @@ class ParallelRangeDownloader(
             }
         }
 
-        val chunks = RangeChunkPlanner.planChunks(resolvedTotal, chunkSizeBytes)
+        val maxConns = maxConnections.coerceIn(1, 6)
+        val effectiveChunkSize = if (initialChunkWritten) {
+            chunkSizeBytes
+        } else {
+            RangeChunkPlanner.computeOptimalChunkSize(resolvedTotal, chunkSizeBytes, maxConns)
+        }
+        val chunks = RangeChunkPlanner.planChunks(resolvedTotal, effectiveChunkSize)
         if (chunks.isEmpty()) {
             downloadLinear(client, url, userAgent, partFile, tracker, emitProgress)
             finalizePartFile(partFile, finalFile, stateFile)
@@ -251,22 +256,24 @@ class ParallelRangeDownloader(
             return
         }
 
-        val controller = AdaptiveConcurrencyController(maxConnections.coerceIn(1, 4))
+        val controller = AdaptiveConcurrencyController(maxConns)
         val fallbackToLinear = AtomicBoolean(false)
         val syncCompleted = Collections.synchronizedSet(completedChunks)
         val stateLock = Any()
+        val nextChunkIdx = AtomicInteger(0)
 
         RandomAccessFile(partFile, "rw").use { raf ->
             val channel = raf.channel
-            val semaphore = Semaphore(controller.currentLimit)
 
             try {
                 coroutineScope {
-                    val jobs = pendingChunks.map { chunk ->
+                    val workers = (0 until maxConns).map { workerId ->
                         async {
-                            if (fallbackToLinear.get()) return@async
-                            semaphore.withPermit {
-                                if (fallbackToLinear.get()) return@withPermit
+                            while (!fallbackToLinear.get()) {
+                                if (workerId >= controller.currentLimit) break
+                                val idx = nextChunkIdx.getAndIncrement()
+                                if (idx >= pendingChunks.size) break
+                                val chunk = pendingChunks[idx]
                                 downloadChunkWithRetry(
                                     client = client,
                                     url = url,
@@ -287,7 +294,7 @@ class ParallelRangeDownloader(
                             }
                         }
                     }
-                    jobs.awaitAll()
+                    workers.awaitAll()
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

@@ -33,14 +33,61 @@ class RangeChunkPlannerTest {
     }
 
     @Test
-    fun `adaptive concurrency controller steps down and downgrades to linear`() {
-        val controller = AdaptiveConcurrencyController(initialLimit = 3)
-        assertEquals(3, controller.currentLimit)
+    fun `adaptive concurrency controller allows up to 6 steps down and downgrades to linear`() {
+        val controller = AdaptiveConcurrencyController(initialLimit = 6)
+        assertEquals(6, controller.currentLimit)
         controller.stepDownOnThrottle()
-        assertEquals(2, controller.currentLimit)
+        assertEquals(5, controller.currentLimit)
         controller.downgradeToLinear()
         assertEquals(1, controller.currentLimit)
         assertTrue(controller.isDowngraded)
+    }
+
+    @Test
+    fun `computeOptimalChunkSize caps large files splits medium files and floors tiny files`() {
+        val twoMb = 2L * 1024L * 1024L
+        val fiveHundredTwelveKb = RangeChunkPlanner.MIN_ADAPTIVE_CHUNK_BYTES
+
+        // Large file: keep configured 2 MB chunk size
+        assertEquals(
+            twoMb,
+            RangeChunkPlanner.computeOptimalChunkSize(
+                totalBytes = 50L * 1024L * 1024L,
+                configuredChunkBytes = twoMb,
+                targetConnections = 5
+            )
+        )
+
+        // Medium file (5 MB across 5 connections -> 1 MB chunks instead of 2 MB)
+        val fiveMb = 5L * 1024L * 1024L
+        assertEquals(
+            1L * 1024L * 1024L,
+            RangeChunkPlanner.computeOptimalChunkSize(
+                totalBytes = fiveMb,
+                configuredChunkBytes = twoMb,
+                targetConnections = 5
+            )
+        )
+
+        // Small file (1 MB across 5 connections -> floored at 512 KB)
+        assertEquals(
+            fiveHundredTwelveKb,
+            RangeChunkPlanner.computeOptimalChunkSize(
+                totalBytes = 1L * 1024L * 1024L,
+                configuredChunkBytes = twoMb,
+                targetConnections = 5
+            )
+        )
+
+        // Tiny file smaller than 512 KB -> floored at totalBytes
+        assertEquals(
+            200_000L,
+            RangeChunkPlanner.computeOptimalChunkSize(
+                totalBytes = 200_000L,
+                configuredChunkBytes = twoMb,
+                targetConnections = 5
+            )
+        )
     }
 
     @Test

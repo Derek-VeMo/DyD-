@@ -115,7 +115,7 @@ class ExtractionRulesParserTest {
 
         assertEquals(1, rules.version)
         assertEquals(10, rules.rangeChunkSizeMb)
-        assertEquals(4, rules.rangeConnectionsPerTrack)
+        assertEquals(6, rules.rangeConnectionsPerTrack)
         assertEquals(1, rules.lookaheadCount)
         assertEquals(ExtractionRules.DEFAULT_INNERTUBE_CLIENTS.size, rules.innertubeClients.size)
         assertEquals(8, rules.aria2cConnections)

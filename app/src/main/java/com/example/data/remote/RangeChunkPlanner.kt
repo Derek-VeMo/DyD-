@@ -49,6 +49,23 @@ data class CombinedProgressSnapshot(
 internal object RangeChunkPlanner {
 
     private val CONTENT_RANGE_REGEX = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+    const val MIN_ADAPTIVE_CHUNK_BYTES: Long = 512L * 1024L
+
+    fun computeOptimalChunkSize(
+        totalBytes: Long,
+        configuredChunkBytes: Long,
+        targetConnections: Int
+    ): Long {
+        if (totalBytes <= 0L || configuredChunkBytes <= 0L) return configuredChunkBytes.coerceAtLeast(1L)
+        val conns = targetConnections.coerceIn(1, 6)
+        if (conns == 1) return configuredChunkBytes
+        val evenSplit = (totalBytes + conns - 1L) / conns
+        return when {
+            evenSplit >= configuredChunkBytes -> configuredChunkBytes
+            evenSplit <= MIN_ADAPTIVE_CHUNK_BYTES -> minOf(MIN_ADAPTIVE_CHUNK_BYTES, totalBytes)
+            else -> evenSplit
+        }
+    }
 
     fun planChunks(totalBytes: Long, chunkSizeBytes: Long): List<RangeChunk> {
         if (totalBytes <= 0L || chunkSizeBytes <= 0L) return emptyList()
@@ -73,11 +90,11 @@ internal object RangeChunkPlanner {
 
 /**
  * Adaptive concurrency limiter for HTTP Range chunks. Starts at [initialLimit]
- * (typically 2-4 per track) and immediately downgrades to 1 if the server ignores
+ * (typically 2-6 per track) and immediately downgrades to 1 if the server ignores
  * Range (HTTP 200) or throttles with HTTP 403.
  */
 class AdaptiveConcurrencyController(initialLimit: Int) {
-    private val current = AtomicInteger(initialLimit.coerceIn(1, 4))
+    private val current = AtomicInteger(initialLimit.coerceIn(1, 6))
     private val downgraded = AtomicBoolean(false)
 
     val currentLimit: Int

@@ -1211,6 +1211,8 @@ class MediaRepository(
             setLiveProgress(taskId, startText)
             onProgressUpdate(playerResult.title.ifBlank { task.title }, 0, startText, plan.expectedTotalBytes <= 0L)
 
+            var lastDbReportAt = 0L
+            var lastDbPct = -1
             val downloadResult = try {
                 coroutineScope {
                     val currentJob = coroutineContext[Job]
@@ -1225,14 +1227,22 @@ class MediaRepository(
                             onProgress = { snapshot ->
                                 val statusLine = snapshot.formatStatus("Rápido nativo")
                                 setLiveProgress(taskId, statusLine)
-                                progressUpdates.trySend(
-                                    ProgressUpdate.Report(
-                                        taskId = taskId,
-                                        status = DownloadStatus.DOWNLOADING.name,
-                                        progress = snapshot.percent,
-                                        progressText = statusLine
+                                val now = System.currentTimeMillis()
+                                if (snapshot.percent >= 100 ||
+                                    snapshot.percent >= lastDbPct + 2 ||
+                                    now - lastDbReportAt >= 700L
+                                ) {
+                                    lastDbReportAt = now
+                                    lastDbPct = snapshot.percent
+                                    progressUpdates.trySend(
+                                        ProgressUpdate.Report(
+                                            taskId = taskId,
+                                            status = DownloadStatus.DOWNLOADING.name,
+                                            progress = snapshot.percent,
+                                            progressText = statusLine
+                                        )
                                     )
-                                )
+                                }
                                 onProgressUpdate(
                                     playerResult.title.ifBlank { task.title },
                                     snapshot.percent,
