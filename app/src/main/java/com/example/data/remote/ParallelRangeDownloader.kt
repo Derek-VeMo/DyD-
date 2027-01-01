@@ -48,8 +48,8 @@ class ParallelRangeDownloader(
 ) {
     private companion object {
         const val BUFFER_SIZE = 256 * 1024
-        const val FREE_SPACE_MARGIN_BYTES = 20L * 1024L * 1024L
-        const val PROGRESS_REPORT_INTERVAL_MS = 350L
+        const val FREE_SPACE_MARGIN_BYTES = 6L * 1024L * 1024L
+        const val PROGRESS_REPORT_INTERVAL_MS = 280L
     }
 
     suspend fun downloadPlan(
@@ -58,6 +58,7 @@ class ParallelRangeDownloader(
         chunkSizeBytes: Long,
         connectionsPerTrack: Int,
         socketTimeoutSeconds: Int,
+        destinationSpaceDir: File? = null,
         onProgress: (CombinedProgressSnapshot) -> Unit
     ): Pair<File?, File?> = withContext(Dispatchers.IO) {
         workDir.mkdirs()
@@ -71,6 +72,9 @@ class ParallelRangeDownloader(
         val totalExpected = plan.expectedTotalBytes
         if (totalExpected > 0L) {
             ensureEnoughDiskSpace(workDir, totalExpected)
+            if (destinationSpaceDir != null) {
+                ensureEnoughDiskSpace(destinationSpaceDir, totalExpected)
+            }
         }
 
         val emitProgress: (Boolean) -> Unit = { force ->
@@ -156,17 +160,17 @@ class ParallelRangeDownloader(
         val knownTotal = stream.contentLength
         val resolvedTotal: Long
         var initialChunkWritten = false
+        val firstChunkEnd = RangeChunkPlanner.MIN_ADAPTIVE_CHUNK_BYTES - 1L
 
         if (knownTotal > 0L) {
             resolvedTotal = knownTotal
         } else {
-            // Zero HEAD probe: fetch chunk 0 with GET Range and learn total from Content-Range
-            val probeEnd = chunkSizeBytes - 1L
+            // Zero HEAD probe: fetch lightweight chunk 0 with GET Range and learn total from Content-Range
             val firstReq = Request.Builder()
                 .url(url)
                 .header("User-Agent", userAgent)
                 .header("Accept-Encoding", "identity")
-                .header("Range", "bytes=0-$probeEnd")
+                .header("Range", "bytes=0-$firstChunkEnd")
                 .build()
             executeCancellable(client, firstReq).use { response ->
                 when (response.code) {
@@ -192,7 +196,6 @@ class ParallelRangeDownloader(
                         ensureEnoughDiskSpace(partFile.parentFile ?: partFile, resolvedTotal)
                         tracker.addExpectedTotal(resolvedTotal)
                         RandomAccessFile(partFile, "rw").use { raf ->
-                            raf.setLength(resolvedTotal)
                             val channel = raf.channel
                             val buffer = ByteArray(BUFFER_SIZE)
                             val byteBuf = ByteBuffer.wrap(buffer)
@@ -235,13 +238,13 @@ class ParallelRangeDownloader(
         val completedChunks = loadCompletedChunks(stateFile).toMutableSet()
         if (initialChunkWritten) completedChunks.add(0)
 
-        // If part file was deleted or truncated unexpectedly, discard resume metadata
-        if (!partFile.exists() || partFile.length() != resolvedTotal) {
+        // Validate existing part file without synchronous full-file setLength preallocation
+        if (!partFile.exists() || partFile.length() <= 0L || partFile.length() > resolvedTotal) {
             if (!initialChunkWritten) {
                 completedChunks.clear()
                 stateFile.delete()
+                if (partFile.exists()) partFile.delete()
             }
-            RandomAccessFile(partFile, "rw").use { it.setLength(resolvedTotal) }
         }
 
         val resumedBytes = chunks.filter { it.index in completedChunks }.sumOf { it.sizeBytes }
@@ -461,12 +464,17 @@ class ParallelRangeDownloader(
     }
 
     private fun ensureEnoughDiskSpace(dir: File, requiredBytes: Long) {
+        if (requiredBytes <= 0L) return
+        val target = if (dir.exists()) dir else dir.parentFile ?: dir
         runCatching {
-            val stats = StatFs(dir.absolutePath)
+            val stats = StatFs(target.absolutePath)
             val available = stats.availableBytes
-            if (available < requiredBytes + FREE_SPACE_MARGIN_BYTES) {
+            val needed = requiredBytes + FREE_SPACE_MARGIN_BYTES
+            if (available < needed) {
+                val availMb = available / (1024L * 1024L)
+                val needMb = needed / (1024L * 1024L)
                 throw InsufficientStorageException(
-                    "Espacio insuficiente en el dispositivo para preasignar esta descarga."
+                    "Espacio insuficiente: disponibles $availMb MB, necesarios $needMb MB."
                 )
             }
         }.onFailure { err ->

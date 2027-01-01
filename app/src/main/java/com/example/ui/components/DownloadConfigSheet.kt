@@ -215,6 +215,19 @@ fun DownloadConfigSheet(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (mediaInfo.usedNativeEngine && !isMembersOnly) {
+                            Surface(
+                                color = Color(0xFF17261E),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.sheet_instant_badge),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF56C285),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         if (isMembersOnly) {
                             Surface(
                                 color = StatusWarningContainer,
@@ -361,12 +374,18 @@ fun DownloadConfigSheet(
                     ) {
                         mediaInfo.availableResolutions.forEach { res ->
                             val selected = config.resolution == res
+                            val estBytes = mediaInfo.estimatedSizesByResolution[res] ?: 0L
+                            val labelText = if (estBytes > 0L) {
+                                "$res • ${formatApproxSize(estBytes)}"
+                            } else {
+                                res
+                            }
                             FilterChip(
                                 selected = selected,
                                 onClick = { onConfigChange { it.copy(resolution = res) } },
                                 label = {
                                     Text(
-                                        text = res,
+                                        text = labelText,
                                         style = MaterialTheme.typography.labelMedium
                                     )
                                 },
@@ -405,6 +424,11 @@ fun DownloadConfigSheet(
                             AudioCodecPreference.MP3 to R.string.sheet_audio_mp3_chip
                         ).forEach { (codec, labelRes) ->
                             val selected = config.audioPreference == codec
+                            val m4aSuffix = if (codec == AudioCodecPreference.M4A && mediaInfo.estimatedM4aBytes > 0L) {
+                                " • ${formatApproxSize(mediaInfo.estimatedM4aBytes)}"
+                            } else {
+                                ""
+                            }
                             FilterChip(
                                 selected = selected,
                                 onClick = {
@@ -417,7 +441,12 @@ fun DownloadConfigSheet(
                                         it.copy(format = fmt, audioPreference = codec)
                                     }
                                 },
-                                label = { Text(stringResource(labelRes), style = MaterialTheme.typography.labelMedium) },
+                                label = {
+                                    Text(
+                                        text = stringResource(labelRes) + m4aSuffix,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = CrimsonCore,
                                     selectedLabelColor = Color.White,
@@ -452,12 +481,18 @@ fun DownloadConfigSheet(
                         ) {
                             mediaInfo.availableBitrates.forEach { kbps ->
                                 val selected = config.audioBitrateKbps == kbps
+                                val mp3Bytes = mediaInfo.estimatedMp3BytesByBitrate[kbps] ?: 0L
+                                val bitrateLabel = if (mp3Bytes > 0L) {
+                                    "$kbps kbps • ${formatApproxSize(mp3Bytes)}"
+                                } else {
+                                    "$kbps kbps"
+                                }
                                 FilterChip(
                                     selected = selected,
                                     onClick = { onConfigChange { it.copy(audioBitrateKbps = kbps) } },
                                     label = {
                                         Text(
-                                            text = "$kbps kbps",
+                                            text = bitrateLabel,
                                             style = MaterialTheme.typography.labelMedium
                                         )
                                     },
@@ -802,5 +837,17 @@ fun DownloadConfigSheet(
                 )
             }
         }
+    }
+}
+
+private fun formatApproxSize(bytes: Long): String {
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1024.0) {
+        String.format(java.util.Locale.US, "~%.2f GB", mb / 1024.0)
+    } else if (mb >= 1.0) {
+        String.format(java.util.Locale.US, "~%.1f MB", mb)
+    } else {
+        val kb = (bytes / 1024.0).coerceAtLeast(1.0)
+        String.format(java.util.Locale.US, "~%.0f KB", kb)
     }
 }

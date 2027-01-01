@@ -4,29 +4,89 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
+import androidx.annotation.RequiresApi
 import java.io.File
+import java.io.FileDescriptor
 import java.io.IOException
 import java.nio.ByteBuffer
 
 /**
  * Lightweight zero-reencode MP4 remuxer built on Android's native MediaExtractor + MediaMuxer.
- * Joins H.264 (avc1) video and AAC (mp4a) audio in seconds without spawning FFmpeg.
+ * Joins H.264 (avc1) video and AAC (mp4a) audio with interleaved timestamps directly into
+ * either a MediaStore FileDescriptor (API 26+, zero intermediate copy) or a target File.
  */
 object NativeMp4Muxer {
 
     private const val DEFAULT_BUFFER_SIZE = 512 * 1024
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    fun muxVideoAndAudioToFd(
+        videoFile: File,
+        audioFile: File,
+        outputFd: FileDescriptor
+    ) {
+        validateInputs(videoFile, audioFile)
+        val videoExtractor = MediaExtractor()
+        val audioExtractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+
+        try {
+            videoExtractor.setDataSource(videoFile.absolutePath)
+            audioExtractor.setDataSource(audioFile.absolutePath)
+
+            val videoTrackIdx = findTrackIndex(videoExtractor, "video/")
+                ?: throw IOException("No se encontró pista de video compatible.")
+            val audioTrackIdx = findTrackIndex(audioExtractor, "audio/")
+                ?: throw IOException("No se encontró pista de audio compatible.")
+
+            videoExtractor.selectTrack(videoTrackIdx)
+            audioExtractor.selectTrack(audioTrackIdx)
+
+            val videoFormat = videoExtractor.getTrackFormat(videoTrackIdx)
+            val audioFormat = audioExtractor.getTrackFormat(audioTrackIdx)
+
+            muxer = MediaMuxer(outputFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            applyRotationHint(muxer, videoFormat)
+
+            val muxVideoTrack = muxer.addTrack(videoFormat)
+            val muxAudioTrack = muxer.addTrack(audioFormat)
+            muxer.start()
+
+            val bufferCapacity = maxOf(
+                DEFAULT_BUFFER_SIZE,
+                safeMaxInputSize(videoFormat),
+                safeMaxInputSize(audioFormat)
+            )
+            val buffer = ByteBuffer.allocateDirect(bufferCapacity)
+            val bufferInfo = MediaCodec.BufferInfo()
+
+            interleaveSamples(
+                videoExtractor = videoExtractor,
+                audioExtractor = audioExtractor,
+                muxer = muxer,
+                muxVideoTrack = muxVideoTrack,
+                muxAudioTrack = muxAudioTrack,
+                buffer = buffer,
+                bufferInfo = bufferInfo
+            )
+
+            muxer.stop()
+            muxer.release()
+            muxer = null
+        } finally {
+            runCatching { muxer?.release() }
+            runCatching { videoExtractor.release() }
+            runCatching { audioExtractor.release() }
+        }
+    }
 
     fun muxVideoAndAudio(
         videoFile: File,
         audioFile: File,
         outputFile: File
     ) {
-        if (!videoFile.exists() || videoFile.length() == 0L) {
-            throw IOException("Pista de video vacía o inexistente.")
-        }
-        if (!audioFile.exists() || audioFile.length() == 0L) {
-            throw IOException("Pista de audio vacía o inexistente.")
-        }
+        validateInputs(videoFile, audioFile)
 
         val tempOutput = File(outputFile.parentFile, "${outputFile.name}.mux.tmp")
         if (tempOutput.exists()) tempOutput.delete()
@@ -51,11 +111,7 @@ object NativeMp4Muxer {
             val audioFormat = audioExtractor.getTrackFormat(audioTrackIdx)
 
             muxer = MediaMuxer(tempOutput.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
-            if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
-                val rotation = runCatching { videoFormat.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
-                muxer.setOrientationHint(rotation)
-            }
+            applyRotationHint(muxer, videoFormat)
 
             val muxVideoTrack = muxer.addTrack(videoFormat)
             val muxAudioTrack = muxer.addTrack(audioFormat)
@@ -69,8 +125,15 @@ object NativeMp4Muxer {
             val buffer = ByteBuffer.allocateDirect(bufferCapacity)
             val bufferInfo = MediaCodec.BufferInfo()
 
-            copySamples(videoExtractor, muxer, muxVideoTrack, buffer, bufferInfo)
-            copySamples(audioExtractor, muxer, muxAudioTrack, buffer, bufferInfo)
+            interleaveSamples(
+                videoExtractor = videoExtractor,
+                audioExtractor = audioExtractor,
+                muxer = muxer,
+                muxVideoTrack = muxVideoTrack,
+                muxAudioTrack = muxAudioTrack,
+                buffer = buffer,
+                bufferInfo = bufferInfo
+            )
 
             muxer.stop()
             muxer.release()
@@ -88,6 +151,22 @@ object NativeMp4Muxer {
             runCatching { muxer?.release() }
             runCatching { videoExtractor.release() }
             runCatching { audioExtractor.release() }
+        }
+    }
+
+    private fun validateInputs(videoFile: File, audioFile: File) {
+        if (!videoFile.exists() || videoFile.length() == 0L) {
+            throw IOException("Pista de video vacía o inexistente.")
+        }
+        if (!audioFile.exists() || audioFile.length() == 0L) {
+            throw IOException("Pista de audio vacía o inexistente.")
+        }
+    }
+
+    private fun applyRotationHint(muxer: MediaMuxer, videoFormat: MediaFormat) {
+        if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+            val rotation = runCatching { videoFormat.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
+            muxer.setOrientationHint(rotation)
         }
     }
 
@@ -110,34 +189,54 @@ object NativeMp4Muxer {
         }
     }
 
-    private fun copySamples(
-        extractor: MediaExtractor,
+    private fun interleaveSamples(
+        videoExtractor: MediaExtractor,
+        audioExtractor: MediaExtractor,
         muxer: MediaMuxer,
-        muxTrackIndex: Int,
+        muxVideoTrack: Int,
+        muxAudioTrack: Int,
         buffer: ByteBuffer,
         bufferInfo: MediaCodec.BufferInfo
     ) {
-        var lastPtsUs = -1L
-        while (true) {
-            buffer.clear()
-            val sampleSize = extractor.readSampleData(buffer, 0)
-            if (sampleSize < 0) break
+        var videoDone = false
+        var audioDone = false
+        var lastVideoPts = -1L
+        var lastAudioPts = -1L
 
-            val rawPts = extractor.sampleTime
-            val pts = if (rawPts <= lastPtsUs) {
-                lastPtsUs + 1L
-            } else {
-                rawPts.coerceAtLeast(0L)
+        while (!videoDone || !audioDone) {
+            val writeVideo = when {
+                videoDone -> false
+                audioDone -> true
+                else -> videoExtractor.sampleTime <= audioExtractor.sampleTime
             }
-            lastPtsUs = pts
 
-            bufferInfo.offset = 0
-            bufferInfo.size = sampleSize
-            bufferInfo.presentationTimeUs = pts
-            bufferInfo.flags = extractor.sampleFlags
-
-            muxer.writeSampleData(muxTrackIndex, buffer, bufferInfo)
-            extractor.advance()
+            if (writeVideo) {
+                buffer.clear()
+                val size = videoExtractor.readSampleData(buffer, 0)
+                if (size < 0) {
+                    videoDone = true
+                    continue
+                }
+                val rawPts = videoExtractor.sampleTime
+                val pts = if (rawPts <= lastVideoPts) lastVideoPts + 1L else rawPts.coerceAtLeast(0L)
+                lastVideoPts = pts
+                bufferInfo.set(0, size, pts, videoExtractor.sampleFlags)
+                muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                videoExtractor.advance()
+            } else {
+                buffer.clear()
+                val size = audioExtractor.readSampleData(buffer, 0)
+                if (size < 0) {
+                    audioDone = true
+                    continue
+                }
+                val rawPts = audioExtractor.sampleTime
+                val pts = if (rawPts <= lastAudioPts) lastAudioPts + 1L else rawPts.coerceAtLeast(0L)
+                lastAudioPts = pts
+                bufferInfo.set(0, size, pts, audioExtractor.sampleFlags)
+                muxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
+                audioExtractor.advance()
+            }
         }
     }
 }

@@ -39,8 +39,12 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+import com.example.data.model.BrowserUiState
+import com.example.data.model.ClipboardPrompt
+
 enum class AppTab {
     HOME,
+    EXPLORE,
     QUEUE,
     LIBRARY,
     SETTINGS
@@ -91,6 +95,16 @@ class MainViewModel(
     private val _prefetchState = MutableStateFlow<PrefetchState>(PrefetchState.Idle)
     val prefetchState: StateFlow<PrefetchState> = _prefetchState.asStateFlow()
 
+    private val _clipboardPrompt = MutableStateFlow<ClipboardPrompt?>(null)
+    val clipboardPrompt: StateFlow<ClipboardPrompt?> = _clipboardPrompt.asStateFlow()
+
+    private val _browserState = MutableStateFlow(BrowserUiState())
+    val browserState: StateFlow<BrowserUiState> = _browserState.asStateFlow()
+
+    private val _tempCacheBytes = MutableStateFlow(0L)
+    val tempCacheBytes: StateFlow<Long> = _tempCacheBytes.asStateFlow()
+
+    private var lastHandledClipboardUrl: String? = null
     private var prefetchJob: Job? = null
     private var isSubmittingDownload = false
     private var isQuickExtracting = false
@@ -107,15 +121,89 @@ class MainViewModel(
                 repository.setMaxConcurrentDownloads(currentSettings.maxConcurrentDownloads)
             }
         }
+        refreshTempCacheSize()
     }
 
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
+        if (tab == AppTab.LIBRARY || tab == AppTab.SETTINGS) {
+            refreshTempCacheSize()
+        }
+    }
+
+    fun refreshTempCacheSize() {
+        viewModelScope.launch {
+            _tempCacheBytes.value = repository.getTempCacheSizeBytes()
+        }
+    }
+
+    fun clearTempCache() {
+        viewModelScope.launch {
+            val freed = repository.clearTempCache()
+            _tempCacheBytes.value = repository.getTempCacheSizeBytes()
+            val freedMb = freed / (1024.0 * 1024.0)
+            emitMessage(
+                if (freed > 0L) String.format(java.util.Locale.US, "Caché liberado: %.1f MB", freedMb)
+                else "El caché temporal ya está limpio."
+            )
+        }
+    }
+
+    fun checkClipboardText(rawText: String?) {
+        val extracted = MediaUrlParser.extractFirstUrl(rawText) ?: return
+        if (extracted == lastHandledClipboardUrl) return
+        if (extracted == _urlInput.value && _activeMediaInfo.value != null) return
+        val hostLabel = friendlyPlatformLabel(extracted)
+        _clipboardPrompt.value = ClipboardPrompt(url = extracted, hostLabel = hostLabel)
+        // Warm up metadata immediately so tapping "Descargar" opens the sheet instantaneously
+        schedulePrefetch(extracted, debounceMs = 0L)
+    }
+
+    fun acceptClipboardPrompt() {
+        val prompt = _clipboardPrompt.value ?: return
+        lastHandledClipboardUrl = prompt.url
+        _clipboardPrompt.value = null
+        _urlInput.value = prompt.url
+        analyzeUrl(prompt.url, forceAudioMp3 = false)
+    }
+
+    fun dismissClipboardPrompt() {
+        val prompt = _clipboardPrompt.value ?: return
+        lastHandledClipboardUrl = prompt.url
+        _clipboardPrompt.value = null
+    }
+
+    fun updateBrowserState(transform: (BrowserUiState) -> BrowserUiState) {
+        _browserState.update(transform)
+    }
+
+    fun analyzeBrowserDetectedMedia() {
+        val state = _browserState.value
+        val target = state.detectedMediaUrl ?: MediaUrlParser.extractFirstUrl(state.currentUrl)
+        if (target.isNullOrBlank()) {
+            emitMessage("Navega a un video o publicación compatible para detectarlo.")
+            return
+        }
+        _urlInput.value = target
+        analyzeUrl(target, forceAudioMp3 = false)
+    }
+
+    private fun friendlyPlatformLabel(url: String): String {
+        val host = runCatching { android.net.Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+        return when {
+            host.contains("youtube.com") || host.contains("youtu.be") -> "YouTube"
+            host.contains("tiktok.com") -> "TikTok"
+            host.contains("instagram.com") -> "Instagram"
+            host.contains("facebook.com") || host.contains("fb.watch") -> "Facebook"
+            host.contains("x.com") || host.contains("twitter.com") -> "X / Twitter"
+            host.contains("soundcloud.com") -> "SoundCloud"
+            else -> host.removePrefix("www.").removePrefix("m.").ifBlank { "Enlace web" }
+        }
     }
 
     fun updateUrlInput(value: String) {
         _urlInput.value = value
-        schedulePrefetch(value, debounceMs = 400L)
+        schedulePrefetch(value, debounceMs = 250L)
     }
 
     private fun schedulePrefetch(rawText: String, debounceMs: Long) {
@@ -348,7 +436,7 @@ class MainViewModel(
                     if (isM4a) "Extrayendo audio M4A rápido en tu teléfono."
                     else "Extrayendo MP3 (${currentSettings.defaultAudioBitrateKbps} kbps) en tu teléfono."
                 )
-                repository.scheduleDownloads(listOf(id), currentSettings.wifiOnly)
+                repository.scheduleDownloads(listOf(id), currentSettings.wifiOnly, currentSettings)
             } finally {
                 isQuickExtracting = false
             }
@@ -424,7 +512,7 @@ class MainViewModel(
                     _selectedTab.value = AppTab.QUEUE
                     val skipNote = if (skippedMembers > 0) " ($skippedMembers solo miembros omitidos)" else ""
                     emitMessage("${ids.size} elementos encolados$skipNote.")
-                    repository.scheduleDownloads(ids, currentSettings.wifiOnly)
+                    repository.scheduleDownloads(ids, currentSettings.wifiOnly, currentSettings)
                 } else {
                     DownloadTaskEntity(
                         sourceUrl = info.url,
@@ -444,7 +532,7 @@ class MainViewModel(
                         _activeMediaInfo.value = null
                         _selectedTab.value = AppTab.QUEUE
                         emitMessage("Descarga iniciada en tu teléfono.")
-                        repository.scheduleDownloads(listOf(id), currentSettings.wifiOnly)
+                        repository.scheduleDownloads(listOf(id), currentSettings.wifiOnly, currentSettings)
                     }
                 }
             } finally {
@@ -465,7 +553,7 @@ class MainViewModel(
         viewModelScope.launch {
             if (repository.resumeTask(taskId)) {
                 val currentSettings = settingsDataStore.settingsFlow.first()
-                repository.scheduleDownloads(listOf(taskId), currentSettings.wifiOnly)
+                repository.scheduleDownloads(listOf(taskId), currentSettings.wifiOnly, currentSettings)
             }
         }
     }
@@ -474,7 +562,7 @@ class MainViewModel(
         viewModelScope.launch {
             if (repository.resetForRetry(taskId)) {
                 val currentSettings = settingsDataStore.settingsFlow.first()
-                repository.scheduleDownloads(listOf(taskId), currentSettings.wifiOnly)
+                repository.scheduleDownloads(listOf(taskId), currentSettings.wifiOnly, currentSettings)
             }
         }
     }

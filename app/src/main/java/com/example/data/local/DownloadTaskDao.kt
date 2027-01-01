@@ -21,6 +21,11 @@ interface DownloadTaskDao {
     suspend fun getActiveTaskIds(): List<Long>
 
     @Query(
+        "SELECT id FROM download_tasks WHERE status IN ('QUEUED', 'ANALYZING', 'DOWNLOADING', 'CONVERTING', 'PAUSED')"
+    )
+    suspend fun getActiveOrPausedTaskIds(): List<Long>
+
+    @Query(
         "SELECT * FROM download_tasks WHERE status = 'QUEUED' AND id != :excludeTaskId ORDER BY createdAt ASC LIMIT :limit"
     )
     suspend fun getQueuedTasks(excludeTaskId: Long, limit: Int): List<DownloadTaskEntity>

@@ -82,6 +82,18 @@ import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.PulsoMediaTheme
 import kotlinx.coroutines.flow.collectLatest
 
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.ui.text.style.TextOverflow
+import com.example.data.model.DownloadStatus
+import com.example.ui.components.ClipboardBanner
+import com.example.ui.screens.ExploreBrowserScreen
+
 private data class NavDestination(
     val tab: AppTab,
     val labelRes: Int,
@@ -92,6 +104,7 @@ private data class NavDestination(
 
 private val NAV_ITEMS = listOf(
     NavDestination(AppTab.HOME, R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
+    NavDestination(AppTab.EXPLORE, R.string.nav_explore, Icons.Rounded.Explore, Icons.Outlined.Explore, "nav_explore"),
     NavDestination(AppTab.QUEUE, R.string.nav_queue, Icons.Rounded.DownloadForOffline, Icons.Outlined.DownloadForOffline, "nav_queue"),
     NavDestination(AppTab.LIBRARY, R.string.nav_library, Icons.Rounded.VideoLibrary, Icons.Outlined.VideoLibrary, "nav_library"),
     NavDestination(AppTab.SETTINGS, R.string.nav_settings, Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_settings")
@@ -132,6 +145,26 @@ class MainActivity : ComponentActivity() {
         viewModel.onAppResumed()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            inspectClipboardForMediaUrl()
+        }
+    }
+
+    private fun inspectClipboardForMediaUrl() {
+        runCatching {
+            val clipboard = getSystemService(ClipboardManager::class.java) ?: return
+            if (!clipboard.hasPrimaryClip()) return
+            val desc = clipboard.primaryClipDescription ?: return
+            val hasText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+                desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+            if (!hasText) return
+            val clipText = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+            viewModel.checkClipboardText(clipText)
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -161,6 +194,18 @@ private fun PulsoRoot(viewModel: MainViewModel) {
     val prefetchState by viewModel.prefetchState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val liveProgressInfo by viewModel.liveProgressInfo.collectAsStateWithLifecycle()
+    val clipboardPrompt by viewModel.clipboardPrompt.collectAsStateWithLifecycle()
+    val browserState by viewModel.browserState.collectAsStateWithLifecycle()
+    val tempCacheBytes by viewModel.tempCacheBytes.collectAsStateWithLifecycle()
+
+    val activeQueueCount = remember(tasks) {
+        tasks.count {
+            it.parsedStatus == DownloadStatus.QUEUED ||
+                it.parsedStatus == DownloadStatus.ANALYZING ||
+                it.parsedStatus == DownloadStatus.DOWNLOADING ||
+                it.parsedStatus == DownloadStatus.CONVERTING
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -241,7 +286,7 @@ private fun PulsoRoot(viewModel: MainViewModel) {
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             floatingActionButton = {
-                if (selectedTab != AppTab.SETTINGS) {
+                if (selectedTab == AppTab.HOME || selectedTab == AppTab.QUEUE || selectedTab == AppTab.LIBRARY) {
                     ExtendedFloatingActionButton(
                         onClick = { viewModel.openQuickMp3Dialog() },
                         containerColor = CrimsonCore,
@@ -276,12 +321,34 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                                 selected = selected,
                                 onClick = { viewModel.selectTab(dest.tab) },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
-                                        contentDescription = stringResource(dest.labelRes)
+                                    if (dest.tab == AppTab.QUEUE && activeQueueCount > 0) {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge(containerColor = CrimsonCore, contentColor = Color.White) {
+                                                    Text(activeQueueCount.toString())
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
+                                                contentDescription = stringResource(dest.labelRes)
+                                            )
+                                        }
+                                    } else {
+                                        Icon(
+                                            imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
+                                            contentDescription = stringResource(dest.labelRes)
+                                        )
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        text = stringResource(dest.labelRes),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 },
-                                label = { Text(stringResource(dest.labelRes)) },
+                                alwaysShowLabel = true,
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = CrimsonOnContainer,
                                     selectedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -312,10 +379,25 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                                 selected = selected,
                                 onClick = { viewModel.selectTab(dest.tab) },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
-                                        contentDescription = stringResource(dest.labelRes)
-                                    )
+                                    if (dest.tab == AppTab.QUEUE && activeQueueCount > 0) {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge(containerColor = CrimsonCore, contentColor = Color.White) {
+                                                    Text(activeQueueCount.toString())
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
+                                                contentDescription = stringResource(dest.labelRes)
+                                            )
+                                        }
+                                    } else {
+                                        Icon(
+                                            imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
+                                            contentDescription = stringResource(dest.labelRes)
+                                        )
+                                    }
                                 },
                                 label = { Text(stringResource(dest.labelRes)) },
                                 colors = NavigationRailItemDefaults.colors(
@@ -335,61 +417,81 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.TopCenter
                 ) {
-                    Box(
+                    val isExplore = selectedTab == AppTab.EXPLORE
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 760.dp)
+                            .fillMaxSize()
+                            .then(if (isExplore) Modifier else Modifier.widthIn(max = 760.dp))
                     ) {
-                        when (selectedTab) {
-                            AppTab.HOME -> HomeScreen(
-                                urlInput = urlInput,
-                                isAnalyzing = isAnalyzing,
-                                engineStatus = engineStatus,
-                                recentTasks = tasks,
-                                onUrlChange = viewModel::updateUrlInput,
-                                onAnalyzeClick = viewModel::analyzeCurrentUrl,
-                                onOpenQuickMp3 = viewModel::openQuickMp3Dialog,
-                                onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
-                                onOpenQueue = { viewModel.selectTab(AppTab.QUEUE) },
-                                onCancelTask = viewModel::cancelTask,
-                                onPauseTask = viewModel::pauseTask,
-                                onResumeTask = viewModel::resumeTask,
-                                onRetryTask = viewModel::retryTask,
-                                onDeleteTask = viewModel::deleteTask,
-                                onOpenTask = openTask,
-                                onShareTask = shareTask,
-                                liveProgressInfo = liveProgressInfo,
-                                prefetchState = prefetchState
-                            )
-                            AppTab.QUEUE -> QueueScreen(
-                                tasks = tasks,
-                                onCancelTask = viewModel::cancelTask,
-                                onPauseTask = viewModel::pauseTask,
-                                onResumeTask = viewModel::resumeTask,
-                                onRetryTask = viewModel::retryTask,
-                                onDeleteTask = viewModel::deleteTask,
-                                onOpenTask = openTask,
-                                onShareTask = shareTask,
-                                liveProgressInfo = liveProgressInfo
-                            )
-                            AppTab.LIBRARY -> LibraryScreen(
-                                tasks = tasks,
-                                onDeleteTask = viewModel::deleteTask,
-                                onOpenTask = openTask,
-                                onShareTask = shareTask
-                            )
-                            AppTab.SETTINGS -> SettingsScreen(
-                                settings = settings,
-                                engineStatus = engineStatus,
-                                rulesStatus = rulesStatus,
-                                isUpdatingEngine = isUpdatingEngine,
-                                isUpdatingRules = isUpdatingRules,
-                                onUpdateSettings = viewModel::updateSettings,
-                                onReinitEngine = viewModel::reinitEngine,
-                                onUpdateEngine = viewModel::updateEngine,
-                                onRefreshRules = viewModel::refreshRules,
-                                onCheckUpdates = { repo, token -> viewModel.checkForUpdates(repo, token) }
-                            )
+                        ClipboardBanner(
+                            prompt = clipboardPrompt,
+                            onAccept = viewModel::acceptClipboardPrompt,
+                            onDismiss = viewModel::dismissClipboardPrompt
+                        )
+
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            when (selectedTab) {
+                                AppTab.HOME -> HomeScreen(
+                                    urlInput = urlInput,
+                                    isAnalyzing = isAnalyzing,
+                                    engineStatus = engineStatus,
+                                    recentTasks = tasks,
+                                    onUrlChange = viewModel::updateUrlInput,
+                                    onAnalyzeClick = viewModel::analyzeCurrentUrl,
+                                    onOpenQuickMp3 = viewModel::openQuickMp3Dialog,
+                                    onOpenExplore = { viewModel.selectTab(AppTab.EXPLORE) },
+                                    onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
+                                    onOpenQueue = { viewModel.selectTab(AppTab.QUEUE) },
+                                    onCancelTask = viewModel::cancelTask,
+                                    onPauseTask = viewModel::pauseTask,
+                                    onResumeTask = viewModel::resumeTask,
+                                    onRetryTask = viewModel::retryTask,
+                                    onDeleteTask = viewModel::deleteTask,
+                                    onOpenTask = openTask,
+                                    onShareTask = shareTask,
+                                    liveProgressInfo = liveProgressInfo,
+                                    prefetchState = prefetchState
+                                )
+                                AppTab.EXPLORE -> ExploreBrowserScreen(
+                                    browserState = browserState,
+                                    isAnalyzing = isAnalyzing,
+                                    onStateChange = viewModel::updateBrowserState,
+                                    onAnalyzeMedia = viewModel::analyzeBrowserDetectedMedia
+                                )
+                                AppTab.QUEUE -> QueueScreen(
+                                    tasks = tasks,
+                                    onCancelTask = viewModel::cancelTask,
+                                    onPauseTask = viewModel::pauseTask,
+                                    onResumeTask = viewModel::resumeTask,
+                                    onRetryTask = viewModel::retryTask,
+                                    onDeleteTask = viewModel::deleteTask,
+                                    onOpenTask = openTask,
+                                    onShareTask = shareTask,
+                                    liveProgressInfo = liveProgressInfo
+                                )
+                                AppTab.LIBRARY -> LibraryScreen(
+                                    tasks = tasks,
+                                    tempCacheBytes = tempCacheBytes,
+                                    onClearTempCache = viewModel::clearTempCache,
+                                    onDeleteTask = viewModel::deleteTask,
+                                    onOpenTask = openTask,
+                                    onShareTask = shareTask
+                                )
+                                AppTab.SETTINGS -> SettingsScreen(
+                                    settings = settings,
+                                    engineStatus = engineStatus,
+                                    rulesStatus = rulesStatus,
+                                    isUpdatingEngine = isUpdatingEngine,
+                                    isUpdatingRules = isUpdatingRules,
+                                    tempCacheBytes = tempCacheBytes,
+                                    onClearTempCache = viewModel::clearTempCache,
+                                    onUpdateSettings = viewModel::updateSettings,
+                                    onReinitEngine = viewModel::reinitEngine,
+                                    onUpdateEngine = viewModel::updateEngine,
+                                    onRefreshRules = viewModel::refreshRules,
+                                    onCheckUpdates = { repo, token -> viewModel.checkForUpdates(repo, token) }
+                                )
+                            }
                         }
                     }
                 }

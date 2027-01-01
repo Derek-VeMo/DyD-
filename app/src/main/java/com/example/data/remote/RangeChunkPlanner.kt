@@ -72,8 +72,10 @@ internal object RangeChunkPlanner {
         val chunks = mutableListOf<RangeChunk>()
         var start = 0L
         var index = 0
+        val firstChunkSize = minOf(MIN_ADAPTIVE_CHUNK_BYTES, chunkSizeBytes)
         while (start < totalBytes) {
-            val end = minOf(start + chunkSizeBytes - 1L, totalBytes - 1L)
+            val size = if (index == 0) firstChunkSize else chunkSizeBytes
+            val end = minOf(start + size - 1L, totalBytes - 1L)
             chunks.add(RangeChunk(index = index, startInclusive = start, endInclusive = end))
             start = end + 1L
             index++

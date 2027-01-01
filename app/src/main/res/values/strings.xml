@@ -3,6 +3,7 @@
 
     <!-- Navigation -->
     <string name="nav_home">Inicio</string>
+    <string name="nav_explore">Explorar</string>
     <string name="nav_queue">Cola</string>
     <string name="nav_library">Biblioteca</string>
     <string name="nav_settings">Ajustes</string>
@@ -73,7 +74,22 @@
     <string name="sheet_audio_m4a_chip">M4A (Rápido)</string>
     <string name="sheet_audio_mp3_chip">MP3</string>
     <string name="sheet_audio_m4a_hint">Copia la pista de audio sin recodificar: inicia y termina mucho más rápido.</string>
-    <string name="sheet_video_mux_hint">En 1080p+, descarga video y audio en paralelo por rangos HTTP y los une en MP4 con MediaMuxer sin recodificar (respaldo FFmpeg/yt-dlp si aplica).</string>
+    <string name="sheet_video_mux_hint">Arranque nativo paralelo y unión progresiva directo en Descargas/PulsoMedia sin duplicar espacio.</string>
+    <string name="sheet_instant_badge">Inicio rápido</string>
+
+    <!-- Clipboard & Browser -->
+    <string name="clipboard_detected_title">Enlace de %1$s detectado</string>
+    <string name="clipboard_action_download">Descargar</string>
+    <string name="browser_back">Atrás</string>
+    <string name="browser_forward">Adelante</string>
+    <string name="browser_reload">Recargar</string>
+    <string name="browser_speed_dial">Accesos rápidos</string>
+    <string name="browser_address_hint">Busca o escribe una dirección web…</string>
+    <string name="browser_speed_dial_title">Explorar plataformas</string>
+    <string name="browser_speed_dial_subtitle">Abre cualquier sitio compatible y toca el botón rojo flotante para descargar al instante.</string>
+    <string name="browser_download_pill">Descargar video</string>
+    <string name="browser_analyze_page">Analizar página</string>
+    <string name="home_open_browser">Abrir explorador</string>
 
     <!-- Queue & Library -->
     <string name="queue_title">Cola de descargas</string>
@@ -89,6 +105,8 @@
     <string name="library_filter_audio">Audio</string>
     <string name="empty_library_title">Tu biblioteca está vacía</string>
     <string name="empty_library_desc">Aquí encontrarás los videos HD y MP3 completados para abrir o compartir.</string>
+    <string name="library_cache_label">Caché temporal: %1$s</string>
+    <string name="library_clear_cache">Liberar</string>
 
     <!-- Statuses -->
     <string name="status_queued">En cola</string>
@@ -124,7 +142,7 @@
     <string name="settings_default_bitrate">Bitrate MP3 por defecto</string>
     <string name="settings_parallel_downloads">Descargas simultáneas</string>
     <string name="settings_parallel_downloads_option">%1$d a la vez</string>
-    <string name="settings_parallel_downloads_hint">1 es lo más ligero para el teléfono. El límite se aplica a toda la cola.</string>
+    <string name="settings_parallel_downloads_hint">2 ofrece el mejor equilibrio entre rapidez y fluidez. El límite se aplica a toda la cola.</string>
     <string name="settings_default_subtitles">Activar subtítulos automáticamente</string>
     <string name="settings_subtitle_lang">Idioma de subtítulos</string>
     <string name="settings_audio_lang">Idioma de audio preferido</string>

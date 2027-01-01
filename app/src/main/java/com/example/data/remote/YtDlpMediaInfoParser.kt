@@ -52,20 +52,43 @@ internal object YtDlpMediaInfoParser {
         }
 
         val formats = json.optJSONArray("formats") ?: JSONArray()
+        val durationSeconds = json.optLong("duration", 0L)
         val heights = sortedSetOf<Int>()
         val audioLanguages = linkedSetOf<String>()
         var hasAudioFormat = false
         var hasFragmentedStreams = false
         var hasProgressiveStreams = false
+        var bestAudioBytes = 0L
+        val heightBestSizes = mutableMapOf<Int, Long>()
+
         for (index in 0 until formats.length()) {
             val format = formats.optJSONObject(index) ?: continue
             val videoCodec = stringValue(format, "vcodec")
-            val height = format.optInt("height", 0)
-            if (height > 0 && videoCodec != "none") heights += height
-
             val audioCodec = stringValue(format, "acodec")
+            val height = format.optInt("height", 0)
+            val explicitBytes = format.optLong("filesize", 0L)
+                .takeIf { it > 0L }
+                ?: format.optLong("filesize_approx", 0L).takeIf { it > 0L }
+                ?: run {
+                    val tbr = format.optDouble("tbr", 0.0)
+                    if (tbr > 0.0 && durationSeconds > 0L) ((tbr * 1000.0 * durationSeconds) / 8.0).toLong() else 0L
+                }
+
+            if (height > 0 && videoCodec != "none") {
+                heights += height
+                if (explicitBytes > 0L) {
+                    val current = heightBestSizes[height] ?: 0L
+                    if (explicitBytes > current) heightBestSizes[height] = explicitBytes
+                }
+            }
+
             val language = stringValue(format, "language")
-            if (audioCodec != "none") hasAudioFormat = true
+            if (audioCodec != "none") {
+                hasAudioFormat = true
+                if (videoCodec == "none" && explicitBytes > bestAudioBytes) {
+                    bestAudioBytes = explicitBytes
+                }
+            }
             if (audioCodec != "none" && language.isNotBlank() && language != "und") {
                 audioLanguages += language
             }
@@ -79,6 +102,17 @@ internal object YtDlpMediaInfoParser {
         }
         if (heights.isEmpty() && !hasAudioFormat) {
             throw IllegalStateException("yt-dlp no encontró formatos de video descargables.")
+        }
+
+        val estimatedResSizes = heightBestSizes.mapKeys { (h, _) -> "${h}p" }.mapValues { (_, vBytes) ->
+            if (bestAudioBytes > 0L && vBytes > 0L) vBytes + bestAudioBytes else vBytes
+        }
+        val estimatedMp3Sizes = if (durationSeconds > 0L) {
+            MediaInfo.DEFAULT_BITRATES.associateWith { kbps ->
+                (kbps * 1000L * durationSeconds) / 8L
+            }
+        } else {
+            emptyMap()
         }
 
         val originalLanguage = stringValue(json, "language")
@@ -102,7 +136,7 @@ internal object YtDlpMediaInfoParser {
             title = title,
             channel = channelName(json),
             thumbnailUrl = thumbnail,
-            durationLabel = formatDuration(json.optLong("duration", 0L), isLive),
+            durationLabel = formatDuration(durationSeconds, isLive),
             kind = kind,
             availability = Availability.PUBLIC,
             availableResolutions = heights.map { "${it}p" },
@@ -112,7 +146,10 @@ internal object YtDlpMediaInfoParser {
                     subtitleOptions(json.optJSONObject("automatic_captions"), true)
                 ).distinctBy { it.languageCode.lowercase(Locale.ROOT) },
             hasFragmentedStreams = hasFragmentedStreams,
-            hasProgressiveStreams = hasProgressiveStreams || !hasFragmentedStreams
+            hasProgressiveStreams = hasProgressiveStreams || !hasFragmentedStreams,
+            estimatedSizesByResolution = estimatedResSizes,
+            estimatedM4aBytes = bestAudioBytes,
+            estimatedMp3BytesByBitrate = estimatedMp3Sizes
         )
     }
 

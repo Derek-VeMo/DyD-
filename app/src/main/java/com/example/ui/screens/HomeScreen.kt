@@ -63,6 +63,7 @@ fun HomeScreen(
     onUrlChange: (String) -> Unit,
     onAnalyzeClick: () -> Unit,
     onOpenQuickMp3: () -> Unit,
+    onOpenExplore: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenQueue: () -> Unit,
     onCancelTask: (Long) -> Unit,
@@ -292,6 +293,45 @@ fun HomeScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Audio", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+
+                    Surface(
+                        color = ElevatedSlate,
+                        shape = MaterialTheme.shapes.medium,
+                        border = BorderStroke(1.dp, com.example.ui.theme.HairlineBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.medium)
+                            .clickable { onOpenExplore() }
+                            .testTag("home_open_explore_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    tint = CrimsonCore,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.home_open_browser),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Text(
+                                text = "YouTube · TikTok · Reels",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }

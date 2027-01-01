@@ -82,6 +82,13 @@ class MediaInfoCache(
         }
     }
 
+    fun clearAll() {
+        entries.clear()
+        runCatching {
+            dir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
     private fun keyForUrl(rawUrl: String): String {
         val normalized = rawUrl.trim().lowercase(Locale.ROOT)
         val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray())

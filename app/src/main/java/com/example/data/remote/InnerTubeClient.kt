@@ -58,6 +58,21 @@ class InnerTubeClient(
     }
 
     /**
+     * Pre-warms DNS + TLS + HTTP/2 connection pool to youtube.com in the background
+     * so the very first InnerTube resolve starts without cold handshake latency.
+     */
+    suspend fun warmUp() = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://www.youtube.com/generate_204")
+                .head()
+                .header("User-Agent", WEB_USER_AGENT)
+                .build()
+            httpClient.newCall(req).execute().close()
+        }
+    }
+
+    /**
      * Resolves video formats via staggered parallel racing with TRUE OkHttp call cancellation:
      * as soon as the fastest client returns valid direct streams, losing OkHttp calls are
      * immediately cancelled instead of blocking coroutineScope until timeout.

@@ -84,7 +84,10 @@ data class MediaInfo(
     val hasFragmentedStreams: Boolean = false,
     val hasProgressiveStreams: Boolean = true,
     val usedNativeEngine: Boolean = false,
-    val resolutionLatencyMs: Long = 0L
+    val resolutionLatencyMs: Long = 0L,
+    val estimatedSizesByResolution: Map<String, Long> = emptyMap(),
+    val estimatedM4aBytes: Long = 0L,
+    val estimatedMp3BytesByBitrate: Map<Int, Long> = emptyMap()
 ) {
     companion object {
         val DEFAULT_RESOLUTIONS = listOf("360p", "480p", "720p", "1080p", "1440p", "2160p")
@@ -98,6 +101,26 @@ data class MediaInfo(
             SubtitleOption("pt", "Portugués"),
             SubtitleOption("fr", "Francés")
         )
+    }
+}
+
+data class ClipboardPrompt(
+    val url: String,
+    val hostLabel: String
+)
+
+data class BrowserUiState(
+    val currentUrl: String = DEFAULT_HOME_URL,
+    val pageTitle: String = "Explorar",
+    val isLoading: Boolean = false,
+    val progress: Int = 0,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val detectedMediaUrl: String? = null,
+    val showSpeedDial: Boolean = true
+) {
+    companion object {
+        const val DEFAULT_HOME_URL = "https://m.youtube.com"
     }
 }
 
@@ -121,7 +144,7 @@ data class AppSettings(
     val defaultSubtitlesEnabled: Boolean = false,
     val defaultSubtitleLanguage: String = "es",
     val preferredAudioLanguage: String = "orig",
-    val maxConcurrentDownloads: Int = 1,
+    val maxConcurrentDownloads: Int = 2,
     val wifiOnly: Boolean = true,
     val githubRepo: String = "",
     val githubToken: String = ""

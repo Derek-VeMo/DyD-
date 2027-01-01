@@ -186,6 +186,46 @@ internal object InnerTubeParser {
         val hasProgressive = result.streams.any { it.isDirect && it.isProgressive }
         val hasFragmented = !result.hlsManifestUrl.isNullOrBlank() || !result.dashManifestUrl.isNullOrBlank()
 
+        val directStreams = result.streams.filter { it.isDirect }
+        val bestAudio = selectBestMp4aAudio(directStreams, null)
+        val bestAudioBytes = estimateStreamBytes(bestAudio, result.lengthSeconds)
+
+        val estimatedResSizes = buildMap<String, Long> {
+            heights.forEach { targetHeight ->
+                val progressive = directStreams
+                    .filter { it.isProgressive && it.isMp4Container && it.height > 0 }
+                    .minByOrNull { kotlin.math.abs(it.height - targetHeight) }
+                    ?.takeIf { snapToStandardResolution(it.height) == targetHeight }
+
+                val adaptive = directStreams
+                    .filter { it.isVideoOnly && it.isAvc1 && it.isMp4Container && it.height > 0 }
+                    .minByOrNull { kotlin.math.abs(it.height - targetHeight) }
+                    ?: directStreams
+                        .filter { it.isVideoOnly && it.height > 0 }
+                        .minByOrNull { kotlin.math.abs(it.height - targetHeight) }
+
+                val bytes = when {
+                    progressive != null && (adaptive == null || progressive.height >= adaptive.height) -> {
+                        estimateStreamBytes(progressive, result.lengthSeconds)
+                    }
+                    adaptive != null -> {
+                        val vBytes = estimateStreamBytes(adaptive, result.lengthSeconds)
+                        if (vBytes > 0L) vBytes + bestAudioBytes else 0L
+                    }
+                    else -> 0L
+                }
+                if (bytes > 0L) put("${targetHeight}p", bytes)
+            }
+        }
+
+        val estimatedMp3Sizes = if (result.lengthSeconds > 0L) {
+            MediaInfo.DEFAULT_BITRATES.associateWith { kbps ->
+                (kbps * 1000L * result.lengthSeconds) / 8L
+            }
+        } else {
+            emptyMap()
+        }
+
         return MediaInfo(
             url = url,
             title = result.title,
@@ -200,8 +240,20 @@ internal object InnerTubeParser {
             audioTracks = audioTracks,
             subtitles = MediaInfo.DEFAULT_SUBTITLES,
             hasFragmentedStreams = hasFragmented,
-            hasProgressiveStreams = hasProgressive || result.streams.any { it.isDirect && it.isVideoOnly }
+            hasProgressiveStreams = hasProgressive || result.streams.any { it.isDirect && it.isVideoOnly },
+            estimatedSizesByResolution = estimatedResSizes,
+            estimatedM4aBytes = bestAudioBytes,
+            estimatedMp3BytesByBitrate = estimatedMp3Sizes
         )
+    }
+
+    private fun estimateStreamBytes(stream: InnerTubeStream?, durationSeconds: Long): Long {
+        if (stream == null) return 0L
+        if (stream.contentLength > 0L) return stream.contentLength
+        if (stream.bitrate > 0L && durationSeconds > 0L) {
+            return (stream.bitrate * durationSeconds) / 8L
+        }
+        return 0L
     }
 
     /**

@@ -71,6 +71,8 @@ fun SettingsScreen(
     rulesStatus: ExtractionRulesStatus = ExtractionRulesStatus(),
     isUpdatingEngine: Boolean,
     isUpdatingRules: Boolean = false,
+    tempCacheBytes: Long = 0L,
+    onClearTempCache: () -> Unit = {},
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onReinitEngine: () -> Unit,
     onUpdateEngine: () -> Unit,
@@ -246,10 +248,37 @@ fun SettingsScreen(
                 }
 
                 Text(
-                    text = "Motor híbrido activo: InnerTube nativo (ANDROID_VR → iOS → Android) + Range paralelo + MediaMuxer sin recodificar, con respaldo automático yt-dlp/FFmpeg. Las reglas JSON actualizan versiones de cliente, tamaño de chunk y lookahead sin reinstalar la app.",
+                    text = "Motor híbrido activo: InnerTube nativo (ANDROID_VR → iOS → Android) + Range paralelo + MediaMuxer directo a Descargas/PulsoMedia, con respaldo automático yt-dlp/FFmpeg.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                val cacheMbLabel = String.format(java.util.Locale.US, "%.1f MB", tempCacheBytes / (1024.0 * 1024.0))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Almacenamiento temporal",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "Caché actual: $cacheMbLabel (se limpia automáticamente al terminar)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onClearTempCache,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("settings_clear_cache_btn")
+                    ) {
+                        Text(stringResource(R.string.library_clear_cache))
+                    }
+                }
             }
         }
 

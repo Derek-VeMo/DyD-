@@ -93,7 +93,7 @@ data class ExtractionRules(
                 osVersion = "16.7.7.20H330",
                 deviceModel = "iPhone10,4",
                 userAgent = "com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X; en_US)",
-                staggerMs = 150L
+                staggerMs = 70L
             ),
             InnerTubeClientProfile(
                 name = "ANDROID",
@@ -102,7 +102,7 @@ data class ExtractionRules(
                 osVersion = "14",
                 deviceModel = "Pixel 8",
                 userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8) gzip",
-                staggerMs = 250L
+                staggerMs = 140L
             )
         )
 

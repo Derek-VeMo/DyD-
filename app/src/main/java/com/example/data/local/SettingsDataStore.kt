@@ -62,7 +62,7 @@ class SettingsDataStore(private val context: Context) {
             defaultSubtitlesEnabled = prefs[Keys.DEFAULT_SUBTITLES] ?: false,
             defaultSubtitleLanguage = prefs[Keys.DEFAULT_SUB_LANG] ?: "es",
             preferredAudioLanguage = prefs[Keys.PREFERRED_AUDIO_LANG] ?: "orig",
-            maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 1).coerceIn(1, 3),
+            maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 2).coerceIn(1, 3),
             wifiOnly = prefs[Keys.WIFI_ONLY] ?: true,
             githubRepo = prefs[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
             githubToken = prefs[Keys.GITHUB_TOKEN] ?: ""

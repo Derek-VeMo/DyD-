@@ -40,6 +40,8 @@ private enum class LibraryFilter { ALL, VIDEO, AUDIO }
 @Composable
 fun LibraryScreen(
     tasks: List<DownloadTaskEntity>,
+    tempCacheBytes: Long = 0L,
+    onClearTempCache: () -> Unit = {},
     onDeleteTask: (Long) -> Unit,
     onOpenTask: (DownloadTaskEntity) -> Unit,
     onShareTask: (DownloadTaskEntity) -> Unit
@@ -66,11 +68,48 @@ fun LibraryScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = stringResource(R.string.library_title),
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.library_title),
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+
+                if (tempCacheBytes > 1024L * 1024L) {
+                    val mbLabel = String.format(java.util.Locale.US, "%.1f MB", tempCacheBytes / (1024.0 * 1024.0))
+                    androidx.compose.material3.Surface(
+                        color = ElevatedSlate,
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, HairlineBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.library_cache_label, mbLabel),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            androidx.compose.material3.TextButton(
+                                onClick = onClearTempCache,
+                                modifier = Modifier.testTag("library_clear_cache_btn")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.library_clear_cache),
+                                    color = CrimsonCore,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),

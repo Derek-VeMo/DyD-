@@ -114,6 +114,8 @@ class MediaRepository(
     private val progressUpdates = Channel<ProgressUpdate>(Channel.UNLIMITED)
     private val activeTaskIds = ConcurrentHashMap.newKeySet<Long>()
     private val activeNativeJobs = ConcurrentHashMap<Long, Job>()
+    private val inFlightOutcomes = ConcurrentHashMap<Long, CompletableDeferred<DownloadOutcome>>()
+    private val progressListeners = ConcurrentHashMap<Long, (String, Int, String, Boolean) -> Unit>()
     private val lookaheadInFlight = ConcurrentHashMap.newKeySet<String>()
     private val infoCache = MediaInfoCache(context.cacheDir)
     private val innerTubeClient = InnerTubeClient()
@@ -123,7 +125,7 @@ class MediaRepository(
     private val remoteComponentsSupported = AtomicBoolean(true)
 
     @Volatile
-    private var maxConcurrency = 1
+    private var maxConcurrency = 2
 
     private val slotMutex = Mutex()
     private var activeSlots = 0
@@ -172,7 +174,9 @@ class MediaRepository(
             }
         }
         repoScope.launch {
+            pruneOrphanedCacheDirs()
             infoCache.pruneExpired()
+            launch { innerTubeClient.warmUp() }
             ensureEngineReady()
         }
     }
@@ -550,7 +554,11 @@ class MediaRepository(
         repoScope.launch { notifySlotWaiters() }
     }
 
-    suspend fun scheduleDownloads(taskIds: List<Long>, wifiOnly: Boolean) {
+    suspend fun scheduleDownloads(
+        taskIds: List<Long>,
+        wifiOnly: Boolean,
+        settings: AppSettings? = null
+    ) {
         if (taskIds.isEmpty()) return
         val workManager = WorkManager.getInstance(context)
         val waitingForWifi = wifiOnly && !hasUnmeteredNetwork()
@@ -568,6 +576,11 @@ class MediaRepository(
                     progressText = "Esperando Wi-Fi…"
                 )
                 setLiveProgress(taskId, "Esperando Wi-Fi…")
+            } else if (settings != null) {
+                // Immediate in-process launch cuts WorkManager/JobScheduler startup latency (< 100ms)
+                repoScope.launch {
+                    executeDownloadTask(taskId, settings)
+                }
             }
             val request = OneTimeWorkRequestBuilder<DownloadWorker>()
                 .setInputData(workDataOf(DownloadWorker.KEY_TASK_ID to taskId))
@@ -709,23 +722,51 @@ class MediaRepository(
         settings: AppSettings,
         onProgressUpdate: (title: String, progress: Int, text: String, indeterminate: Boolean) -> Unit = { _, _, _, _ -> }
     ): DownloadOutcome = withContext(Dispatchers.IO) {
+        progressListeners[taskId] = onProgressUpdate
+
+        val newDeferred = CompletableDeferred<DownloadOutcome>()
+        val existing = inFlightOutcomes.putIfAbsent(taskId, newDeferred)
+        if (existing != null) {
+            // Task is already executing in-process; attach notification listener and await completion
+            return@withContext try {
+                existing.await()
+            } finally {
+                progressListeners.remove(taskId, onProgressUpdate)
+            }
+        }
+
         setMaxConcurrentDownloads(settings.maxConcurrentDownloads)
         acquireDownloadSlot()
         activeTaskIds.add(taskId)
+        val combinedProgress: (String, Int, String, Boolean) -> Unit = { title, pct, text, ind ->
+            progressListeners[taskId]?.invoke(title, pct, text, ind)
+        }
         try {
-            processDownloadJobLocked(taskId, settings, onProgressUpdate)
+            pruneOrphanedCacheDirs()
+            val outcome = processDownloadJobLocked(taskId, settings, combinedProgress)
+            newDeferred.complete(outcome)
+            outcome
         } catch (cancelled: CancellationException) {
+            newDeferred.cancel(cancelled)
             throw cancelled
         } catch (err: Exception) {
             Log.e(TAG, "No se pudo completar la descarga de la tarea $taskId.", err)
+            val errMsg = if (isOutOfSpaceError(err)) {
+                buildStorageErrorMessage(err)
+            } else {
+                err.localizedMessage ?: "Error al procesar la descarga."
+            }
             taskDao.updateStateIfActive(
                 taskId,
                 DownloadStatus.FAILED.name,
                 0,
-                err.localizedMessage ?: "Error al procesar la descarga."
+                errMsg
             )
+            newDeferred.complete(DownloadOutcome.Failed)
             DownloadOutcome.Failed
         } finally {
+            inFlightOutcomes.remove(taskId, newDeferred)
+            progressListeners.remove(taskId)
             activeTaskIds.remove(taskId)
             clearLiveProgress(taskId)
             releaseDownloadSlot()
@@ -973,6 +1014,11 @@ class MediaRepository(
                 val outputFile = producedFiles.firstOrNull { it.extension.equals(targetExt, ignoreCase = true) }
                     ?: producedFiles.filterNot { isSubtitleFile(it) }.maxByOrNull { it.length() }
                     ?: producedFiles.first()
+
+                // Remove non-output temp fragments before writing to MediaStore to free internal cache space
+                producedFiles.filter { it != outputFile && !isSubtitleFile(it) }.forEach {
+                    runCatching { it.delete() }
+                }
 
                 val mime = MimeTypeMap.getSingleton()
                     .getMimeTypeFromExtension(outputFile.extension.lowercase(Locale.ROOT))
@@ -1224,6 +1270,7 @@ class MediaRepository(
                             chunkSizeBytes = rules.rangeChunkSizeBytes,
                             connectionsPerTrack = rules.rangeConnectionsPerTrack,
                             socketTimeoutSeconds = rules.socketTimeoutSeconds,
+                            destinationSpaceDir = resolvePublicDownloadsCheckDir(),
                             onProgress = { snapshot ->
                                 val statusLine = snapshot.formatStatus("Rápido nativo")
                                 setLiveProgress(taskId, statusLine)
@@ -1268,6 +1315,7 @@ class MediaRepository(
                     continue
                 }
                 Log.w(TAG, "HTTP 403 persistente en descarga nativa ($videoId), pasando a respaldo yt-dlp.")
+                workDir.deleteRecursively()
                 return NativeAttemptOutcome.Fallback("HTTP 403")
             } catch (storage: InsufficientStorageException) {
                 workDir.deleteRecursively()
@@ -1279,8 +1327,19 @@ class MediaRepository(
                 )
                 return NativeAttemptOutcome.Handled(DownloadOutcome.Failed)
             } catch (err: Throwable) {
+                if (isOutOfSpaceError(err)) {
+                    workDir.deleteRecursively()
+                    taskDao.updateStateIfActive(
+                        taskId,
+                        DownloadStatus.FAILED.name,
+                        0,
+                        buildStorageErrorMessage(err)
+                    )
+                    return NativeAttemptOutcome.Handled(DownloadOutcome.Failed)
+                }
                 val shortErr = err.message?.take(36).orEmpty().ifBlank { "error flujo" }
                 Log.w(TAG, "Descarga nativa falló (${err.message}), pasando a respaldo yt-dlp.")
+                workDir.deleteRecursively()
                 return NativeAttemptOutcome.Fallback(shortErr)
             }
 
@@ -1297,42 +1356,181 @@ class MediaRepository(
             val (videoFile, audioFile) = downloadResult
             val baseName = sanitizeFileName(playerResult.title.ifBlank { task.title })
 
-            val finalOutputFile: File
-            val outputName: String
-            val mimeType: String
-
             if (plan.isAudioOnly) {
-                finalOutputFile = audioFile ?: return NativeAttemptOutcome.Fallback("audio vacío")
-                outputName = "$baseName.m4a"
-                mimeType = "audio/mp4"
+                val finalOutputFile = audioFile ?: run {
+                    workDir.deleteRecursively()
+                    return NativeAttemptOutcome.Fallback("audio vacío")
+                }
+                saveFileToMediaStore(taskId, finalOutputFile, "$baseName.m4a", "audio/mp4")
+                workDir.deleteRecursively()
+                return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
             } else if (plan.needsMux && videoFile != null && audioFile != null) {
-                val muxLabel = "Uniendo MP4 (sin recodificar)…"
+                val muxLabel = "Uniendo MP4 directo en Descargas…"
                 taskDao.updateStateIfActive(taskId, DownloadStatus.CONVERTING.name, 98, null, muxLabel)
                 setLiveProgress(taskId, muxLabel)
                 onProgressUpdate(playerResult.title.ifBlank { task.title }, 98, muxLabel, true)
 
-                val muxedFile = File(workDir, "$baseName.mp4")
-                val muxResult = runCatching {
-                    NativeMp4Muxer.muxVideoAndAudio(videoFile, audioFile, muxedFile)
-                }
-                if (muxResult.isFailure) {
-                    Log.w(TAG, "MediaMuxer falló (${muxResult.exceptionOrNull()?.message}), delegando a respaldo yt-dlp/FFmpeg.")
-                    return NativeAttemptOutcome.Fallback("MediaMuxer")
-                }
-                finalOutputFile = muxedFile
-                outputName = "$baseName.mp4"
-                mimeType = "video/mp4"
-            } else {
-                finalOutputFile = videoFile ?: return NativeAttemptOutcome.Fallback("video vacío")
-                outputName = "$baseName.mp4"
-                mimeType = "video/mp4"
-            }
+                val outputName = "$baseName.mp4"
+                val mimeType = "video/mp4"
 
-            saveFileToMediaStore(taskId, finalOutputFile, outputName, mimeType)
-            workDir.deleteRecursively()
-            return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val resolver = context.contentResolver
+                    val pendingUri = createPendingMediaStoreUri(outputName, mimeType)
+                    try {
+                        val pfd = resolver.openFileDescriptor(pendingUri, "rw")
+                            ?: throw IllegalStateException("No se pudo abrir el descriptor de MediaStore.")
+                        pfd.use { fd ->
+                            NativeMp4Muxer.muxVideoAndAudioToFd(videoFile, audioFile, fd.fileDescriptor)
+                        }
+                        // Delete raw tracks BEFORE marking completed to drop disk pressure immediately
+                        runCatching { videoFile.delete() }
+                        runCatching { audioFile.delete() }
+                        val finalSize = queryMediaStoreSize(pendingUri).takeIf { it > 0L }
+                            ?: plan.expectedTotalBytes.coerceAtLeast(0L)
+                        finalizeMediaStoreUri(pendingUri)
+                        completeTaskInDb(taskId, pendingUri, mimeType, outputName, finalSize)
+                        workDir.deleteRecursively()
+                        return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
+                    } catch (muxErr: Throwable) {
+                        runCatching { resolver.delete(pendingUri, null, null) }
+                        if (isOutOfSpaceError(muxErr)) {
+                            workDir.deleteRecursively()
+                            taskDao.updateStateIfActive(
+                                taskId,
+                                DownloadStatus.FAILED.name,
+                                0,
+                                buildStorageErrorMessage(muxErr)
+                            )
+                            return NativeAttemptOutcome.Handled(DownloadOutcome.Failed)
+                        }
+                        Log.w(TAG, "MediaMuxer directo a MediaStore falló (${muxErr.message}), delegando a respaldo yt-dlp.")
+                        workDir.deleteRecursively()
+                        return NativeAttemptOutcome.Fallback("MediaMuxer")
+                    }
+                } else {
+                    val destFile = createLegacyOutputFile(outputName)
+                    val muxResult = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            java.io.RandomAccessFile(destFile, "rw").use { raf ->
+                                NativeMp4Muxer.muxVideoAndAudioToFd(videoFile, audioFile, raf.fd)
+                            }
+                        } else {
+                            NativeMp4Muxer.muxVideoAndAudio(videoFile, audioFile, destFile)
+                        }
+                    }
+                    if (muxResult.isFailure) {
+                        runCatching { destFile.delete() }
+                        val err = muxResult.exceptionOrNull()
+                        if (err != null && isOutOfSpaceError(err)) {
+                            workDir.deleteRecursively()
+                            taskDao.updateStateIfActive(
+                                taskId,
+                                DownloadStatus.FAILED.name,
+                                0,
+                                buildStorageErrorMessage(err)
+                            )
+                            return NativeAttemptOutcome.Handled(DownloadOutcome.Failed)
+                        }
+                        Log.w(TAG, "MediaMuxer falló (${err?.message}), delegando a respaldo yt-dlp/FFmpeg.")
+                        workDir.deleteRecursively()
+                        return NativeAttemptOutcome.Fallback("MediaMuxer")
+                    }
+                    runCatching { videoFile.delete() }
+                    runCatching { audioFile.delete() }
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destFile)
+                    completeTaskInDb(taskId, uri, mimeType, outputName, destFile.length())
+                    workDir.deleteRecursively()
+                    return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
+                }
+            } else {
+                val finalOutputFile = videoFile ?: run {
+                    workDir.deleteRecursively()
+                    return NativeAttemptOutcome.Fallback("video vacío")
+                }
+                saveFileToMediaStore(taskId, finalOutputFile, "$baseName.mp4", "video/mp4")
+                workDir.deleteRecursively()
+                return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
+            }
         }
+        workDir.deleteRecursively()
         return NativeAttemptOutcome.Fallback("reintentos agotados")
+    }
+
+    suspend fun getTempCacheSizeBytes(): Long = withContext(Dispatchers.IO) {
+        val downloadsDir = File(context.cacheDir, "downloads")
+        val dlBytes = if (downloadsDir.exists()) dirSizeBytes(downloadsDir) else 0L
+        val infoBytes = dirSizeBytes(File(context.cacheDir, "info_cache"))
+        dlBytes + infoBytes
+    }
+
+    suspend fun clearTempCache(): Long = withContext(Dispatchers.IO) {
+        val before = getTempCacheSizeBytes()
+        pruneOrphanedCacheDirs(forceIncludePaused = false)
+        infoCache.clearAll()
+        val after = getTempCacheSizeBytes()
+        (before - after).coerceAtLeast(0L)
+    }
+
+    private suspend fun pruneOrphanedCacheDirs(forceIncludePaused: Boolean = false) {
+        runCatching {
+            val downloadsDir = File(context.cacheDir, "downloads")
+            if (!downloadsDir.exists()) return
+            val keepIds = if (forceIncludePaused) {
+                taskDao.getActiveTaskIds().toSet()
+            } else {
+                taskDao.getActiveOrPausedTaskIds().toSet()
+            }
+            downloadsDir.listFiles()?.forEach { child ->
+                val id = child.name.toLongOrNull()
+                if (id == null || (id !in keepIds && !activeTaskIds.contains(id))) {
+                    child.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    private fun dirSizeBytes(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) return file.length()
+        return file.listFiles()?.sumOf { dirSizeBytes(it) } ?: 0L
+    }
+
+    private fun resolvePublicDownloadsCheckDir(): File {
+        return runCatching {
+            val publicDl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (publicDl != null && publicDl.exists()) publicDl
+            else context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        }.getOrElse { context.filesDir }
+    }
+
+    private fun isOutOfSpaceError(err: Throwable): Boolean {
+        var current: Throwable? = err
+        while (current != null) {
+            if (current is InsufficientStorageException) return true
+            val msg = current.message.orEmpty().lowercase(Locale.ROOT)
+            if (msg.contains("enospc") ||
+                msg.contains("no space left") ||
+                msg.contains("espacio insuficiente") ||
+                msg.contains("disk full")
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun buildStorageErrorMessage(err: Throwable): String {
+        val availMb = runCatching {
+            val dlDir = resolvePublicDownloadsCheckDir()
+            android.os.StatFs(dlDir.absolutePath).availableBytes / (1024L * 1024L)
+        }.getOrNull()
+        val base = err.message?.takeIf { it.contains("disponibles", ignoreCase = true) }
+        return base ?: if (availMb != null) {
+            "Espacio insuficiente al guardar en Descargas ($availMb MB libres)."
+        } else {
+            "Espacio insuficiente en el almacenamiento del dispositivo."
+        }
     }
 
     private fun findQuickJsBinaryPath(): String? {
@@ -1348,8 +1546,21 @@ class MediaRepository(
         mimeType: String
     ) {
         val fileSize = sourceFile.length()
-        val savedUri = writeFileToStorage(sourceFile, fileName, mimeType)
+        val savedUri = try {
+            writeFileToStorage(sourceFile, fileName, mimeType)
+        } finally {
+            runCatching { sourceFile.delete() }
+        }
+        completeTaskInDb(taskId, savedUri, mimeType, fileName, fileSize)
+    }
 
+    private suspend fun completeTaskInDb(
+        taskId: Long,
+        savedUri: Uri,
+        mimeType: String,
+        fileName: String,
+        fileSize: Long
+    ) {
         val completed = taskDao.markCompletedIfActive(
             id = taskId,
             status = DownloadStatus.COMPLETED.name,
@@ -1364,6 +1575,43 @@ class MediaRepository(
         }
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private fun createPendingMediaStoreUri(fileName: String, mimeType: String): Uri {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PulsoMedia")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        return resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("No se pudo crear el archivo en Descargas/PulsoMedia")
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private fun finalizeMediaStoreUri(uri: Uri) {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.IS_PENDING, 0)
+        }
+        context.contentResolver.update(uri, values, null, null)
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private fun queryMediaStoreSize(uri: Uri): Long {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    private fun createLegacyOutputFile(fileName: String): File {
+        val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        val dir = File(baseDir, "PulsoMedia")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, fileName)
+    }
+
     private fun writeFileToStorage(
         sourceFile: File,
         fileName: String,
@@ -1371,33 +1619,21 @@ class MediaRepository(
     ): Uri {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PulsoMedia")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val savedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("No se pudo crear el archivo en Descargas/PulsoMedia")
+            val savedUri = createPendingMediaStoreUri(fileName, mimeType)
             try {
                 resolver.openOutputStream(savedUri)?.use { out ->
                     FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 256 * 1024) }
                 } ?: throw IllegalStateException("No se pudo escribir el archivo en Descargas")
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(savedUri, values, null, null)
+                finalizeMediaStoreUri(savedUri)
                 return savedUri
             } catch (e: Throwable) {
                 runCatching { resolver.delete(savedUri, null, null) }
                 throw e
             }
         } else {
-            val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-            val dir = File(baseDir, "PulsoMedia")
-            if (!dir.exists()) dir.mkdirs()
-            val dest = File(dir, fileName)
+            val dest = createLegacyOutputFile(fileName)
             FileOutputStream(dest).use { out ->
-                FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 64 * 1024) }
+                FileInputStream(sourceFile).use { input -> input.copyTo(out, bufferSize = 128 * 1024) }
             }
             return FileProvider.getUriForFile(
                 context,
