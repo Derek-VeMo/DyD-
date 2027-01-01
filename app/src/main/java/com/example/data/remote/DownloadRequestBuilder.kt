@@ -154,7 +154,7 @@ internal object DownloadRequestBuilder {
             addOption("--no-warnings")
             addOption("--no-mtime")
             addOption("--continue")
-            addOption("--socket-timeout", rules.socketTimeoutSeconds.toString())
+            addOption("--socket-timeout", maxOf(rules.socketTimeoutSeconds, 15).toString())
             addOption("--retries", rules.retries.toString())
             addOption("--fragment-retries", rules.fragmentRetries.toString())
 
@@ -179,8 +179,10 @@ internal object DownloadRequestBuilder {
                 )
             } else {
                 addOption("--concurrent-fragments", rules.concurrentFragments.coerceIn(1, 8).toString())
-                addOption("--http-chunk-size", rules.httpChunkSize)
-                addOption("--buffer-size", "64K")
+                if (!strategy.forceMp4Merge) {
+                    addOption("--http-chunk-size", rules.httpChunkSize)
+                }
+                addOption("--buffer-size", "128K")
             }
 
             if (strategy.useQuickJs && !qjsPath.isNullOrBlank()) {

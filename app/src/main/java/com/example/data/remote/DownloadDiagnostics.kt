@@ -21,6 +21,22 @@ internal object DownloadProgressFormatter {
         }
         return listOfNotNull(speed, eta).takeIf { it.isNotEmpty() }?.joinToString(" · ")
     }
+
+    fun formatStage(line: String): String? {
+        val trimmed = line.trim()
+        if (trimmed.isBlank()) return null
+        val lower = trimmed.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("[youtube]") && lower.contains("webpage") -> "extrayendo página…"
+            lower.contains("[youtube]") && lower.contains("player") -> "resolviendo reproductor…"
+            lower.contains("[youtube]") -> "analizando enlace…"
+            lower.contains("[info]") -> "preparando formato…"
+            lower.contains("[download] destination:") -> "abriendo flujo…"
+            lower.contains("sleeping") -> "esperando turno…"
+            lower.contains("retrying") || lower.contains("got error") -> "reintentando conexión…"
+            else -> null
+        }
+    }
 }
 
 internal object DownloadNetworkDiagnostics {

@@ -71,6 +71,11 @@ sealed class DownloadOutcome {
     data object Failed : DownloadOutcome()
 }
 
+private sealed interface NativeAttemptOutcome {
+    data class Handled(val outcome: DownloadOutcome) : NativeAttemptOutcome
+    data class Fallback(val reason: String) : NativeAttemptOutcome
+}
+
 class MediaRepository(
     private val context: Context,
     private val taskDao: DownloadTaskDao,
@@ -769,26 +774,30 @@ class MediaRepository(
         triggerLookaheadForNextTasks(taskId)
 
         // Native InnerTube + Parallel Range + MediaMuxer fast path (no Python cold start!)
+        var fallbackReason: String? = null
         if (rules.innertubeEnabled && MediaUrlParser.isYouTubeUrl(task.sourceUrl) && !isLiveTask) {
-            val nativeOutcome = tryNativeDownload(
-                task = task,
-                workDir = workDir,
-                rules = rules,
-                isAudio = isAudio,
-                isM4aFast = isM4aFast,
-                height = height,
-                isLiveTask = isLiveTask,
-                onProgressUpdate = onProgressUpdate
-            )
-            if (nativeOutcome != null) {
-                return nativeOutcome
+            when (
+                val nativeResult = tryNativeDownload(
+                    task = task,
+                    workDir = workDir,
+                    rules = rules,
+                    isAudio = isAudio,
+                    isM4aFast = isM4aFast,
+                    height = height,
+                    isLiveTask = isLiveTask,
+                    onProgressUpdate = onProgressUpdate
+                )
+            ) {
+                is NativeAttemptOutcome.Handled -> return nativeResult.outcome
+                is NativeAttemptOutcome.Fallback -> fallbackReason = nativeResult.reason
             }
         }
 
+        val reasonSuffix = fallbackReason?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
         val prepLabel = if (cachedInfo != null) {
-            "Respaldo yt-dlp (caché listo)…"
+            "Respaldo yt-dlp$reasonSuffix · caché listo…"
         } else {
-            "Respaldo yt-dlp · preparando…"
+            "Respaldo yt-dlp$reasonSuffix · preparando…"
         }
         taskDao.updateStateIfActive(taskId, DownloadStatus.ANALYZING.name, 0, null, prepLabel)
         setLiveProgress(taskId, prepLabel)
@@ -873,13 +882,13 @@ class MediaRepository(
             var lastReportedStatus: String? = null
             try {
                 val startHint = when {
-                    strategy.useCachedInfoJson -> "Iniciando descarga directa…"
-                    index == 0 -> "Conectando…"
-                    else -> "Probando respaldo único…"
+                    strategy.useCachedInfoJson -> "Respaldo yt-dlp · iniciando desde caché…"
+                    index == 0 -> "Respaldo yt-dlp$reasonSuffix · conectando…"
+                    else -> "Respaldo yt-dlp · probando alternativa…"
                 }
                 taskDao.updateStateIfActive(
                     taskId,
-                    DownloadStatus.DOWNLOADING.name,
+                    DownloadStatus.ANALYZING.name,
                     0,
                     errorMessage = null,
                     progressText = startHint
@@ -887,26 +896,38 @@ class MediaRepository(
                 setLiveProgress(taskId, startHint)
                 onProgressUpdate(task.title, 0, startHint, true)
 
+                var sawTransferBytes = false
                 YoutubeDL.getInstance().execute(request, processId) { progress, etaSeconds, line ->
                     val pct = progress.toInt().coerceIn(0, 100)
                     val isConverting = line.contains("[ExtractAudio]", ignoreCase = true) ||
                         line.contains("[Merger]", ignoreCase = true) ||
                         line.contains("[EmbedSubtitle]", ignoreCase = true) ||
                         line.contains("[ffmpeg]", ignoreCase = true)
-                    val nextStatus = if (isConverting) DownloadStatus.CONVERTING.name else DownloadStatus.DOWNLOADING.name
+                    val speedEta = DownloadProgressFormatter.format(line, etaSeconds)
+                    if (pct > 0 || speedEta != null) sawTransferBytes = true
+                    val nextStatus = when {
+                        isConverting -> DownloadStatus.CONVERTING.name
+                        sawTransferBytes -> DownloadStatus.DOWNLOADING.name
+                        else -> DownloadStatus.ANALYZING.name
+                    }
                     val now = System.currentTimeMillis()
                     val shouldReport = nextStatus != lastReportedStatus ||
-                        (!isConverting && (pct >= lastSavedProgress + 1 || now - lastProgressUpdateAt >= 900))
+                        (!isConverting && (pct >= lastSavedProgress + 1 || now - lastProgressUpdateAt >= 750))
                     if (shouldReport) {
                         val displayText = if (isConverting) {
                             when {
                                 isAudio && isM4aFast -> "Empaquetando M4A sin recodificar…"
                                 isAudio -> "Convirtiendo audio a MP3…"
                                 line.contains("[EmbedSubtitle]", ignoreCase = true) -> "Incrustando subtítulos…"
-                                else -> "Uniendo video y audio (sin recodificar)…"
+                                else -> "Uniendo MP4 (sin recodificar)…"
                             }
+                        } else if (speedEta != null) {
+                            "Respaldo yt-dlp · $speedEta"
+                        } else if (pct > 0) {
+                            "Respaldo yt-dlp · $pct%"
                         } else {
-                            DownloadProgressFormatter.format(line, etaSeconds) ?: "Descargando… $pct%"
+                            val stage = DownloadProgressFormatter.formatStage(line) ?: "preparando flujo…"
+                            "Respaldo yt-dlp$reasonSuffix · $stage"
                         }
                         setLiveProgress(taskId, displayText)
                         progressUpdates.trySend(
@@ -917,7 +938,7 @@ class MediaRepository(
                                 progressText = displayText
                             )
                         )
-                        onProgressUpdate(task.title, pct, displayText, isConverting)
+                        onProgressUpdate(task.title, pct, displayText, isConverting || !sawTransferBytes)
                         lastSavedProgress = maxOf(lastSavedProgress, pct)
                         lastProgressUpdateAt = now
                         lastReportedStatus = nextStatus
@@ -1118,11 +1139,13 @@ class MediaRepository(
         height: Int,
         isLiveTask: Boolean,
         onProgressUpdate: (title: String, progress: Int, text: String, indeterminate: Boolean) -> Unit
-    ): DownloadOutcome? {
+    ): NativeAttemptOutcome {
         val taskId = task.id
-        val videoId = MediaUrlParser.extractVideoId(task.sourceUrl) ?: return null
+        val videoId = MediaUrlParser.extractVideoId(task.sourceUrl)
+            ?: return NativeAttemptOutcome.Fallback("sin videoId")
         val includeSubtitles = !isAudio && !task.subtitleLanguage.isNullOrBlank()
-        if (includeSubtitles || (isAudio && !isM4aFast)) return null
+        if (includeSubtitles) return NativeAttemptOutcome.Fallback("subtítulos")
+        if (isAudio && !isM4aFast) return NativeAttemptOutcome.Fallback("MP3")
 
         val cached = innerTubeClient.cache.getValidPlayer(videoId)
         val initialLabel = if (cached != null) {
@@ -1141,12 +1164,15 @@ class MediaRepository(
                 latestBefore.parsedStatus == DownloadStatus.PAUSED
             ) {
                 if (latestBefore?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
-                return DownloadOutcome.PausedOrCancelled
+                return NativeAttemptOutcome.Handled(DownloadOutcome.PausedOrCancelled)
             }
 
             val bypassCache = attempt > 0
             val resolveResult = innerTubeClient.resolvePlayer(videoId, rules, bypassCache = bypassCache)
-            val playerResult = resolveResult.getOrNull() ?: return null
+            val playerResult = resolveResult.getOrElse { err ->
+                val shortErr = err.message?.take(36).orEmpty().ifBlank { "error red" }
+                return NativeAttemptOutcome.Fallback(shortErr)
+            }
 
             if (playerResult.isMembersOnly) {
                 workDir.deleteRecursively()
@@ -1156,11 +1182,10 @@ class MediaRepository(
                     0,
                     "La plataforma requiere una membresía activa para descargar este contenido."
                 )
-                return DownloadOutcome.MembersOnly
+                return NativeAttemptOutcome.Handled(DownloadOutcome.MembersOnly)
             }
             if (playerResult.isUnavailable) {
-                // Let yt-dlp double-check edge cases unless clearly unavailable
-                return null
+                return NativeAttemptOutcome.Fallback("no disponible")
             }
 
             val decision = InnerTubeParser.chooseNativePlan(
@@ -1177,7 +1202,7 @@ class MediaRepository(
                 is NativeRouteDecision.NativeDirect -> decision.plan
                 is NativeRouteDecision.FallbackYtDlp -> {
                     Log.d(TAG, "Delegando tarea $taskId a respaldo yt-dlp: ${decision.reason}")
-                    return null
+                    return NativeAttemptOutcome.Fallback(decision.reason)
                 }
             }
 
@@ -1225,15 +1250,15 @@ class MediaRepository(
                 if (latest == null || latest.parsedStatus == DownloadStatus.CANCELLED) {
                     workDir.deleteRecursively()
                 }
-                return DownloadOutcome.PausedOrCancelled
+                return NativeAttemptOutcome.Handled(DownloadOutcome.PausedOrCancelled)
             } catch (forbidden: Http403Exception) {
                 innerTubeClient.cache.invalidatePlayer(videoId)
                 if (attempt == 0) {
-                    resetProgressForAttempt(taskId, "Renovando enlace nativo…")
+                    resetProgressForAttempt(taskId, "Rápido nativo · renovando enlace…")
                     continue
                 }
                 Log.w(TAG, "HTTP 403 persistente en descarga nativa ($videoId), pasando a respaldo yt-dlp.")
-                return null
+                return NativeAttemptOutcome.Fallback("HTTP 403")
             } catch (storage: InsufficientStorageException) {
                 workDir.deleteRecursively()
                 taskDao.updateStateIfActive(
@@ -1242,10 +1267,11 @@ class MediaRepository(
                     0,
                     storage.message ?: "Espacio insuficiente en el dispositivo."
                 )
-                return DownloadOutcome.Failed
+                return NativeAttemptOutcome.Handled(DownloadOutcome.Failed)
             } catch (err: Throwable) {
+                val shortErr = err.message?.take(36).orEmpty().ifBlank { "error flujo" }
                 Log.w(TAG, "Descarga nativa falló (${err.message}), pasando a respaldo yt-dlp.")
-                return null
+                return NativeAttemptOutcome.Fallback(shortErr)
             }
 
             flushProgressUpdates()
@@ -1255,7 +1281,7 @@ class MediaRepository(
                 latestAfterDl.parsedStatus == DownloadStatus.PAUSED
             ) {
                 if (latestAfterDl?.parsedStatus != DownloadStatus.PAUSED) workDir.deleteRecursively()
-                return DownloadOutcome.PausedOrCancelled
+                return NativeAttemptOutcome.Handled(DownloadOutcome.PausedOrCancelled)
             }
 
             val (videoFile, audioFile) = downloadResult
@@ -1266,7 +1292,7 @@ class MediaRepository(
             val mimeType: String
 
             if (plan.isAudioOnly) {
-                finalOutputFile = audioFile ?: return null
+                finalOutputFile = audioFile ?: return NativeAttemptOutcome.Fallback("audio vacío")
                 outputName = "$baseName.m4a"
                 mimeType = "audio/mp4"
             } else if (plan.needsMux && videoFile != null && audioFile != null) {
@@ -1281,22 +1307,22 @@ class MediaRepository(
                 }
                 if (muxResult.isFailure) {
                     Log.w(TAG, "MediaMuxer falló (${muxResult.exceptionOrNull()?.message}), delegando a respaldo yt-dlp/FFmpeg.")
-                    return null
+                    return NativeAttemptOutcome.Fallback("MediaMuxer")
                 }
                 finalOutputFile = muxedFile
                 outputName = "$baseName.mp4"
                 mimeType = "video/mp4"
             } else {
-                finalOutputFile = videoFile ?: return null
+                finalOutputFile = videoFile ?: return NativeAttemptOutcome.Fallback("video vacío")
                 outputName = "$baseName.mp4"
                 mimeType = "video/mp4"
             }
 
             saveFileToMediaStore(taskId, finalOutputFile, outputName, mimeType)
             workDir.deleteRecursively()
-            return DownloadOutcome.Completed
+            return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
         }
-        return null
+        return NativeAttemptOutcome.Fallback("reintentos agotados")
     }
 
     private fun findQuickJsBinaryPath(): String? {

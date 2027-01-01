@@ -8,14 +8,20 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class InnerTubeClient(
     val cache: InnerTubeCache = InnerTubeCache(),
@@ -28,11 +34,33 @@ class InnerTubeClient(
         const val WEB_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun numericClientId(clientName: String): String? = when (clientName.uppercase()) {
+            "WEB" -> "1"
+            "MWEB" -> "2"
+            "ANDROID" -> "3"
+            "IOS" -> "5"
+            "ANDROID_VR" -> "28"
+            "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "85"
+            else -> null
+        }
+
+        fun androidSdkFor(clientName: String, osVersion: String): Int? = when (clientName.uppercase()) {
+            "ANDROID_VR" -> 32
+            "ANDROID" -> when {
+                osVersion.startsWith("15") -> 35
+                osVersion.startsWith("14") -> 34
+                osVersion.startsWith("13") -> 33
+                else -> 32
+            }
+            else -> null
+        }
     }
 
     /**
-     * Resolves video formats via staggered parallel racing (e.g. ANDROID_VR -> +150 ms IOS -> +250 ms ANDROID).
-     * Cancels slower clients immediately as soon as any client returns valid direct streams.
+     * Resolves video formats via staggered parallel racing with TRUE OkHttp call cancellation:
+     * as soon as the fastest client returns valid direct streams, losing OkHttp calls are
+     * immediately cancelled instead of blocking coroutineScope until timeout.
      */
     suspend fun resolvePlayer(
         videoId: String,
@@ -114,11 +142,11 @@ class InnerTubeClient(
         }
     }
 
-    private fun fetchPlayerWithProfile(
+    private suspend fun fetchPlayerWithProfile(
         videoId: String,
         profile: InnerTubeClientProfile,
         raceStartNs: Long
-    ): Result<InnerTubePlayerResult> = runCatching {
+    ): Result<InnerTubePlayerResult> = try {
         val apiKey = cache.getApiKey()
         val url = if (!apiKey.isNullOrBlank()) "$PLAYER_ENDPOINT&key=$apiKey" else PLAYER_ENDPOINT
         val visitorData = cache.getVisitorData()
@@ -131,13 +159,17 @@ class InnerTubeClient(
             put("osName", profile.osName)
             put("osVersion", profile.osVersion)
             put("deviceModel", profile.deviceModel)
+            put("userAgent", profile.userAgent)
+            androidSdkFor(profile.name, profile.osVersion)?.let { put("androidSdkVersion", it) }
             if (!visitorData.isNullOrBlank()) {
                 put("visitorData", visitorData)
             }
-            if (profile.name == "ANDROID_VR") {
+            if (profile.name.equals("ANDROID_VR", ignoreCase = true)) {
                 put("deviceMake", "Oculus")
-            } else if (profile.name == "IOS") {
+            } else if (profile.name.equals("IOS", ignoreCase = true)) {
                 put("deviceMake", "Apple")
+            } else if (profile.name.equals("ANDROID", ignoreCase = true)) {
+                put("deviceMake", "Google")
             }
         }
 
@@ -152,20 +184,24 @@ class InnerTubeClient(
             .url(url)
             .header("Content-Type", "application/json")
             .header("User-Agent", profile.userAgent)
-            .header("Origin", "https://www.youtube.com")
+            .header("X-YouTube-Client-Version", profile.version)
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
 
+        numericClientId(profile.name)?.let { id ->
+            requestBuilder.header("X-YouTube-Client-Name", id)
+        }
+        // Only send web Origin for web-family clients; native mobile clients reject mismatched origins
+        if (profile.name.equals("WEB", ignoreCase = true) || profile.name.equals("MWEB", ignoreCase = true)) {
+            requestBuilder.header("Origin", "https://www.youtube.com")
+        }
         if (!visitorData.isNullOrBlank()) {
             requestBuilder.header("X-Goog-Visitor-Id", visitorData)
         }
 
-        httpClient.newCall(requestBuilder.build()).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("InnerTube ${profile.name} HTTP ${response.code}")
-            }
-            val body = response.body?.string().orEmpty()
-            if (body.isBlank()) throw IOException("Respuesta vacía de InnerTube (${profile.name})")
-            val latencyMs = ((System.nanoTime() - raceStartNs) / 1_000_000L).coerceAtLeast(1L)
+        val body = executeCancellable(requestBuilder.build(), "InnerTube ${profile.name}")
+        if (body.isBlank()) throw IOException("Respuesta vacía de InnerTube (${profile.name})")
+        val latencyMs = ((System.nanoTime() - raceStartNs) / 1_000_000L).coerceAtLeast(1L)
+        Result.success(
             InnerTubeParser.parsePlayerResponse(
                 videoId = videoId,
                 clientName = profile.name,
@@ -174,7 +210,11 @@ class InnerTubeClient(
                 fetchedAtMs = System.currentTimeMillis(),
                 latencyMs = latencyMs
             )
-        }
+        )
+    } catch (cancelled: CancellationException) {
+        Result.failure(cancelled)
+    } catch (err: Throwable) {
+        Result.failure(err)
     }
 
     /**
@@ -185,7 +225,7 @@ class InnerTubeClient(
         playlistId: String,
         maxItems: Int = 150
     ): Result<InnerTubePlaylistPage> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val firstPage = executeBrowse(
                 playlistId = playlistId,
                 browseId = "VL$playlistId",
@@ -213,14 +253,20 @@ class InnerTubeClient(
                 throw IOException("La lista no devolvió elementos visibles en InnerTube.")
             }
 
-            firstPage.copy(
-                entries = combined.take(maxItems),
-                continuationToken = nextToken
+            Result.success(
+                firstPage.copy(
+                    entries = combined.take(maxItems),
+                    continuationToken = nextToken
+                )
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
     }
 
-    private fun executeBrowse(
+    private suspend fun executeBrowse(
         playlistId: String,
         browseId: String?,
         continuation: String?
@@ -242,16 +288,41 @@ class InnerTubeClient(
             .url(BROWSE_ENDPOINT)
             .header("Content-Type", "application/json")
             .header("User-Agent", WEB_USER_AGENT)
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
             .header("Origin", "https://www.youtube.com")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("InnerTube browse HTTP ${response.code}")
-            }
-            val body = response.body?.string().orEmpty()
-            return InnerTubeParser.parsePlaylistBrowseResponse(playlistId, body)
+        val body = executeCancellable(request, "InnerTube browse")
+        return InnerTubeParser.parsePlaylistBrowseResponse(playlistId, body)
+    }
+
+    private suspend fun executeCancellable(request: Request, label: String): String {
+        return suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { res ->
+                        if (!res.isSuccessful) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(IOException("$label HTTP ${res.code}"))
+                            }
+                            return
+                        }
+                        val body = runCatching { res.body?.string().orEmpty() }.getOrElse { err ->
+                            if (cont.isActive) cont.resumeWithException(err)
+                            return
+                        }
+                        if (cont.isActive) cont.resume(body)
+                    }
+                }
+            })
         }
     }
 }
