@@ -73,6 +73,23 @@ class InnerTubeClient(
     }
 
     /**
+     * Pre-warms DNS + TLS + HTTP/1.1 connection pool for a resolved googlevideo CDN stream URL
+     * while the user selects a format so download startup incurs zero TLS handshake delay.
+     */
+    suspend fun warmCdnHost(streamUrl: String) = withContext(Dispatchers.IO) {
+        if (!streamUrl.startsWith("http")) return@withContext
+        runCatching {
+            val req = Request.Builder()
+                .url(streamUrl)
+                .get()
+                .header("Range", "bytes=0-0")
+                .header("User-Agent", WEB_USER_AGENT)
+                .build()
+            SharedHttpClient.forStreaming(8).newCall(req).execute().close()
+        }
+    }
+
+    /**
      * Resolves video formats via staggered parallel racing with TRUE OkHttp call cancellation:
      * as soon as the fastest client returns valid direct streams, losing OkHttp calls are
      * immediately cancelled instead of blocking coroutineScope until timeout.
@@ -80,15 +97,19 @@ class InnerTubeClient(
     suspend fun resolvePlayer(
         videoId: String,
         rules: ExtractionRules,
-        bypassCache: Boolean = false
+        bypassCache: Boolean = false,
+        excludedClients: Set<String> = emptySet()
     ): Result<InnerTubePlayerResult> = withContext(Dispatchers.IO) {
         if (!bypassCache) {
             cache.getValidPlayer(videoId)?.let { cached ->
-                return@withContext Result.success(cached)
+                if (cached.clientName !in excludedClients) {
+                    return@withContext Result.success(cached)
+                }
             }
         }
 
-        val profiles = rules.innertubeClients.ifEmpty { ExtractionRules.DEFAULT_INNERTUBE_CLIENTS }
+        val allProfiles = rules.innertubeClients.ifEmpty { ExtractionRules.DEFAULT_INNERTUBE_CLIENTS }
+        val profiles = allProfiles.filterNot { it.name in excludedClients }.ifEmpty { allProfiles }
         val startNs = System.nanoTime()
 
         coroutineScope {

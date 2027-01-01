@@ -292,6 +292,12 @@ class MediaRepository(
             if (!playerResult.isMembersOnly && !playerResult.hasDirectStreams) {
                 throw IllegalStateException("Sin flujos directos en InnerTube.")
             }
+            if (playerResult.hasDirectStreams) {
+                val warmUrl = playerResult.streams.firstOrNull { it.isDirect && !it.url.isNullOrBlank() }?.url
+                if (warmUrl != null) {
+                    repoScope.launch { innerTubeClient.warmCdnHost(warmUrl) }
+                }
+            }
             InnerTubeParser.toMediaInfo(normalizedUrl, playerResult).copy(
                 usedNativeEngine = true,
                 resolutionLatencyMs = playerResult.latencyMs
@@ -742,7 +748,6 @@ class MediaRepository(
             progressListeners[taskId]?.invoke(title, pct, text, ind)
         }
         try {
-            pruneOrphanedCacheDirs()
             val outcome = processDownloadJobLocked(taskId, settings, combinedProgress)
             newDeferred.complete(outcome)
             outcome
@@ -770,6 +775,7 @@ class MediaRepository(
             activeTaskIds.remove(taskId)
             clearLiveProgress(taskId)
             releaseDownloadSlot()
+            repoScope.launch { pruneOrphanedCacheDirs() }
         }
     }
 
@@ -799,7 +805,6 @@ class MediaRepository(
             return DownloadOutcome.RetryLater
         }
 
-        val cachedInfo = infoCache.getValid(task.sourceUrl)
         val rules = rulesManager.currentRules()
         val workDir = File(context.cacheDir, "downloads/$taskId").apply { mkdirs() }
         val isAudio = task.parsedFormat.isAudio
@@ -814,7 +819,7 @@ class MediaRepository(
         // Sliding-window lookahead: warm up the next 2-3 queued YouTube tasks while this one runs
         triggerLookaheadForNextTasks(taskId)
 
-        // Native InnerTube + Parallel Range + MediaMuxer fast path (no Python cold start!)
+        // Native InnerTube + Parallel Range + MediaMuxer/FFmpeg fast path (no Python cold start!)
         var fallbackReason: String? = null
         if (rules.innertubeEnabled && MediaUrlParser.isYouTubeUrl(task.sourceUrl) && !isLiveTask) {
             when (
@@ -822,6 +827,7 @@ class MediaRepository(
                     task = task,
                     workDir = workDir,
                     rules = rules,
+                    settings = settings,
                     isAudio = isAudio,
                     isM4aFast = isM4aFast,
                     height = height,
@@ -834,6 +840,7 @@ class MediaRepository(
             }
         }
 
+        val cachedInfo = infoCache.getValid(task.sourceUrl)
         val reasonSuffix = fallbackReason?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
         val prepLabel = if (cachedInfo != null) {
             "Respaldo yt-dlp$reasonSuffix · caché listo…"
@@ -1180,6 +1187,7 @@ class MediaRepository(
         task: DownloadTaskEntity,
         workDir: File,
         rules: ExtractionRules,
+        settings: AppSettings,
         isAudio: Boolean,
         isM4aFast: Boolean,
         height: Int,
@@ -1191,7 +1199,6 @@ class MediaRepository(
             ?: return NativeAttemptOutcome.Fallback("sin videoId")
         val includeSubtitles = !isAudio && !task.subtitleLanguage.isNullOrBlank()
         if (includeSubtitles) return NativeAttemptOutcome.Fallback("subtítulos")
-        if (isAudio && !isM4aFast) return NativeAttemptOutcome.Fallback("MP3")
 
         val cached = innerTubeClient.cache.getValidPlayer(videoId)
         val initialLabel = if (cached != null) {
@@ -1203,6 +1210,7 @@ class MediaRepository(
         setLiveProgress(taskId, initialLabel)
         onProgressUpdate(task.title, 0, initialLabel, true)
 
+        val excludedClients = mutableSetOf<String>()
         for (attempt in 0..1) {
             val latestBefore = taskDao.getById(taskId)
             if (latestBefore == null ||
@@ -1214,7 +1222,12 @@ class MediaRepository(
             }
 
             val bypassCache = attempt > 0
-            val resolveResult = innerTubeClient.resolvePlayer(videoId, rules, bypassCache = bypassCache)
+            val resolveResult = innerTubeClient.resolvePlayer(
+                videoId = videoId,
+                rules = rules,
+                bypassCache = bypassCache,
+                excludedClients = excludedClients
+            )
             val playerResult = resolveResult.getOrElse { err ->
                 val shortErr = err.message?.take(36).orEmpty().ifBlank { "error red" }
                 return NativeAttemptOutcome.Fallback(shortErr)
@@ -1234,10 +1247,11 @@ class MediaRepository(
                 return NativeAttemptOutcome.Fallback("no disponible")
             }
 
+            // Route both M4A and MP3 through fast native audio download; MP3 transcodes locally via FFmpeg
             val decision = InnerTubeParser.chooseNativePlan(
                 result = playerResult,
                 isAudio = isAudio,
-                isM4aFast = isM4aFast,
+                isM4aFast = isM4aFast || isAudio,
                 targetHeight = height,
                 audioTrackLabel = task.audioTrackLabel,
                 includeSubtitles = includeSubtitles,
@@ -1276,8 +1290,8 @@ class MediaRepository(
                                 setLiveProgress(taskId, statusLine)
                                 val now = System.currentTimeMillis()
                                 if (snapshot.percent >= 100 ||
-                                    snapshot.percent >= lastDbPct + 2 ||
-                                    now - lastDbReportAt >= 700L
+                                    snapshot.percent >= lastDbPct + 1 ||
+                                    now - lastDbReportAt >= 350L
                                 ) {
                                     lastDbReportAt = now
                                     lastDbPct = snapshot.percent
@@ -1310,8 +1324,9 @@ class MediaRepository(
                 return NativeAttemptOutcome.Handled(DownloadOutcome.PausedOrCancelled)
             } catch (forbidden: Http403Exception) {
                 innerTubeClient.cache.invalidatePlayer(videoId)
+                excludedClients.add(plan.clientName)
                 if (attempt == 0) {
-                    resetProgressForAttempt(taskId, "Rápido nativo · renovando enlace…")
+                    resetProgressForAttempt(taskId, "Rápido nativo · cambiando cliente…")
                     continue
                 }
                 Log.w(TAG, "HTTP 403 persistente en descarga nativa ($videoId), pasando a respaldo yt-dlp.")
@@ -1361,9 +1376,29 @@ class MediaRepository(
                     workDir.deleteRecursively()
                     return NativeAttemptOutcome.Fallback("audio vacío")
                 }
-                saveFileToMediaStore(taskId, finalOutputFile, "$baseName.m4a", "audio/mp4")
-                workDir.deleteRecursively()
-                return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
+                if (isM4aFast) {
+                    saveFileToMediaStore(taskId, finalOutputFile, "$baseName.m4a", "audio/mp4")
+                    workDir.deleteRecursively()
+                    return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
+                } else {
+                    val bitrate = task.qualityLabel.filter { it.isDigit() }.toIntOrNull()
+                        ?: settings.defaultAudioBitrateKbps
+                    val mp3Label = "Convirtiendo a MP3 ($bitrate kbps)…"
+                    taskDao.updateStateIfActive(taskId, DownloadStatus.CONVERTING.name, 96, null, mp3Label)
+                    setLiveProgress(taskId, mp3Label)
+                    onProgressUpdate(playerResult.title.ifBlank { task.title }, 96, mp3Label, true)
+
+                    val mp3File = File(workDir, "native_audio.mp3")
+                    val converted = convertAudioToMp3Native(finalOutputFile, mp3File, bitrate)
+                    if (!converted) {
+                        workDir.deleteRecursively()
+                        return NativeAttemptOutcome.Fallback("MP3")
+                    }
+                    runCatching { finalOutputFile.delete() }
+                    saveFileToMediaStore(taskId, mp3File, "$baseName.mp3", "audio/mpeg")
+                    workDir.deleteRecursively()
+                    return NativeAttemptOutcome.Handled(DownloadOutcome.Completed)
+                }
             } else if (plan.needsMux && videoFile != null && audioFile != null) {
                 val muxLabel = "Uniendo MP4 directo en Descargas…"
                 taskDao.updateStateIfActive(taskId, DownloadStatus.CONVERTING.name, 98, null, muxLabel)
@@ -1537,6 +1572,46 @@ class MediaRepository(
         val libDir = context.applicationInfo.nativeLibraryDir ?: return null
         val candidate = File(libDir, "libqjs.so")
         return candidate.takeIf { it.exists() }?.absolutePath
+    }
+
+    private fun convertAudioToMp3Native(
+        inputAudio: File,
+        outputMp3: File,
+        bitrateKbps: Int
+    ): Boolean {
+        return runCatching {
+            FFmpeg.getInstance().init(context)
+            val libDir = context.applicationInfo.nativeLibraryDir ?: return false
+            val ffmpegBin = File(libDir, "libffmpeg.so")
+            if (!ffmpegBin.exists()) return false
+            val ffmpegUsrLib = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
+            val ldPath = listOf(libDir, ffmpegUsrLib.absolutePath)
+                .filter { it.isNotBlank() }
+                .joinToString(":")
+
+            val safeBitrate = bitrateKbps.coerceIn(64, 320)
+            val process = ProcessBuilder(
+                ffmpegBin.absolutePath,
+                "-y",
+                "-i",
+                inputAudio.absolutePath,
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "${safeBitrate}k",
+                outputMp3.absolutePath
+            ).apply {
+                redirectErrorStream(true)
+                environment()["LD_LIBRARY_PATH"] = ldPath
+            }.start()
+
+            process.inputStream.bufferedReader().use { reader ->
+                while (reader.readLine() != null) { /* drain output */ }
+            }
+            val exitCode = process.waitFor()
+            exitCode == 0 && outputMp3.exists() && outputMp3.length() > 0L
+        }.getOrDefault(false)
     }
 
     private suspend fun saveFileToMediaStore(

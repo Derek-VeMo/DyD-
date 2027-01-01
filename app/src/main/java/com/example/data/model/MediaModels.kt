@@ -109,6 +109,11 @@ data class ClipboardPrompt(
     val hostLabel: String
 )
 
+data class BrowserBookmark(
+    val title: String,
+    val url: String
+)
+
 data class BrowserUiState(
     val currentUrl: String = DEFAULT_HOME_URL,
     val pageTitle: String = "Explorar",
@@ -117,10 +122,11 @@ data class BrowserUiState(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val detectedMediaUrl: String? = null,
+    val sniffedMediaUrl: String? = null,
     val showSpeedDial: Boolean = true
 ) {
     companion object {
-        const val DEFAULT_HOME_URL = "https://m.youtube.com"
+        const val DEFAULT_HOME_URL = "https://www.google.com"
     }
 }
 

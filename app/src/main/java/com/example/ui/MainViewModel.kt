@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+import com.example.data.model.BrowserBookmark
 import com.example.data.model.BrowserUiState
 import com.example.data.model.ClipboardPrompt
 
@@ -61,6 +62,9 @@ class MainViewModel(
 
     val settings: StateFlow<AppSettings> = settingsDataStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
+
+    val bookmarks: StateFlow<List<BrowserBookmark>> = settingsDataStore.bookmarksFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val engineStatus: StateFlow<EngineStatus> = repository.engineStatus
 
@@ -174,18 +178,54 @@ class MainViewModel(
     }
 
     fun updateBrowserState(transform: (BrowserUiState) -> BrowserUiState) {
-        _browserState.update(transform)
+        var newlyDetected: String? = null
+        _browserState.update { prev ->
+            val next = transform(prev)
+            if (next.detectedMediaUrl != null && next.detectedMediaUrl != prev.detectedMediaUrl) {
+                newlyDetected = next.detectedMediaUrl
+            }
+            next
+        }
+        newlyDetected?.let { url ->
+            schedulePrefetch(url, debounceMs = 100L)
+        }
     }
 
     fun analyzeBrowserDetectedMedia() {
         val state = _browserState.value
-        val target = state.detectedMediaUrl ?: MediaUrlParser.extractFirstUrl(state.currentUrl)
+        val target = state.detectedMediaUrl
+            ?: state.sniffedMediaUrl
+            ?: MediaUrlParser.extractFirstUrl(state.currentUrl)
         if (target.isNullOrBlank()) {
-            emitMessage("Navega a un video o publicación compatible para detectarlo.")
+            emitMessage("Abre un video o sitio compatible para analizarlo.")
             return
         }
         _urlInput.value = target
         analyzeUrl(target, forceAudioMp3 = false)
+    }
+
+    fun addBrowserBookmark(title: String, rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        val resolved = when {
+            trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.contains('.') && !trimmed.contains(' ') -> "https://$trimmed"
+            else -> ""
+        }
+        if (resolved.isBlank()) {
+            emitMessage("Ingresa una dirección web válida (ej. twitch.tv).")
+            return
+        }
+        viewModelScope.launch {
+            settingsDataStore.addBookmark(title, resolved)
+            emitMessage("Sitio guardado en tus favoritos.")
+        }
+    }
+
+    fun removeBrowserBookmark(url: String) {
+        viewModelScope.launch {
+            settingsDataStore.removeBookmark(url)
+            emitMessage("Sitio eliminado de favoritos.")
+        }
     }
 
     private fun friendlyPlatformLabel(url: String): String {
@@ -509,9 +549,17 @@ class MainViewModel(
                     }
                     val ids = repository.enqueueTasks(entities)
                     _activeMediaInfo.value = null
-                    _selectedTab.value = AppTab.QUEUE
+                    val launchedFromExplore = _selectedTab.value == AppTab.EXPLORE
+                    if (!launchedFromExplore) {
+                        _selectedTab.value = AppTab.QUEUE
+                    }
                     val skipNote = if (skippedMembers > 0) " ($skippedMembers solo miembros omitidos)" else ""
-                    emitMessage("${ids.size} elementos encolados$skipNote.")
+                    val msg = if (launchedFromExplore) {
+                        "Descarga iniciada desde el navegador (${ids.size})$skipNote."
+                    } else {
+                        "${ids.size} elementos encolados$skipNote."
+                    }
+                    emitMessage(msg)
                     repository.scheduleDownloads(ids, currentSettings.wifiOnly, currentSettings)
                 } else {
                     DownloadTaskEntity(
@@ -530,8 +578,14 @@ class MainViewModel(
                     ).let { task ->
                         val id = repository.enqueueTask(task)
                         _activeMediaInfo.value = null
-                        _selectedTab.value = AppTab.QUEUE
-                        emitMessage("Descarga iniciada en tu teléfono.")
+                        val launchedFromExplore = _selectedTab.value == AppTab.EXPLORE
+                        if (!launchedFromExplore) {
+                            _selectedTab.value = AppTab.QUEUE
+                        }
+                        emitMessage(
+                            if (launchedFromExplore) "Descarga iniciada desde el navegador."
+                            else "Descarga iniciada en tu teléfono."
+                        )
                         repository.scheduleDownloads(listOf(id), currentSettings.wifiOnly, currentSettings)
                     }
                 }

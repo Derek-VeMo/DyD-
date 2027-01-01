@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -19,6 +21,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,12 +31,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -41,30 +46,44 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Audiotrack
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,11 +98,11 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
+import com.example.data.model.BrowserBookmark
 import com.example.data.model.BrowserUiState
 import com.example.data.remote.MediaUrlParser
 import com.example.ui.theme.CharcoalSurface
@@ -104,6 +123,13 @@ private data class SpeedDialSite(
 )
 
 private val SPEED_DIAL_SITES = listOf(
+    SpeedDialSite(
+        title = "Google",
+        url = "https://www.google.com",
+        subtitle = "Navega cualquier web",
+        icon = Icons.Rounded.TravelExplore,
+        accent = Color(0xFF4285F4)
+    ),
     SpeedDialSite(
         title = "YouTube",
         url = "https://m.youtube.com",
@@ -133,6 +159,20 @@ private val SPEED_DIAL_SITES = listOf(
         accent = Color(0xFF1976D2)
     ),
     SpeedDialSite(
+        title = "Twitch",
+        url = "https://m.twitch.tv",
+        subtitle = "Clips y streams",
+        icon = Icons.Rounded.LiveTv,
+        accent = Color(0xFF9146FF)
+    ),
+    SpeedDialSite(
+        title = "Reddit",
+        url = "https://www.reddit.com",
+        subtitle = "Foros y videos",
+        icon = Icons.Rounded.Forum,
+        accent = Color(0xFFFF4500)
+    ),
+    SpeedDialSite(
         title = "X / Twitter",
         url = "https://x.com",
         subtitle = "Clips y estados",
@@ -152,29 +192,31 @@ private val SPEED_DIAL_SITES = listOf(
         subtitle = "Cine y HD",
         icon = Icons.Rounded.VideoLibrary,
         accent = Color(0xFF29B6F6)
-    ),
-    SpeedDialSite(
-        title = "Dailymotion",
-        url = "https://www.dailymotion.com",
-        subtitle = "Streams y series",
-        icon = Icons.Rounded.PlayCircle,
-        accent = Color(0xFF7E57C2)
     )
 )
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun ExploreBrowserScreen(
+    isActive: Boolean,
     browserState: BrowserUiState,
+    bookmarks: List<BrowserBookmark>,
     isAnalyzing: Boolean,
     onStateChange: ((BrowserUiState) -> BrowserUiState) -> Unit,
-    onAnalyzeMedia: () -> Unit
+    onAnalyzeMedia: () -> Unit,
+    onAddBookmark: (title: String, url: String) -> Unit,
+    onRemoveBookmark: (url: String) -> Unit
 ) {
     val focusManager = LocalFocusManager.current
     var addressDraft by remember(browserState.currentUrl, browserState.showSpeedDial) {
         mutableStateOf(if (browserState.showSpeedDial) "" else browserState.currentUrl)
     }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var showAddBookmarkDialog by remember { mutableStateOf(false) }
+
+    val isCurrentBookmarked = remember(bookmarks, browserState.currentUrl) {
+        bookmarks.any { it.url.equals(browserState.currentUrl, ignoreCase = true) }
+    }
 
     val navigateToInput: (String) -> Unit = { raw ->
         val trimmed = raw.trim()
@@ -186,19 +228,35 @@ fun ExploreBrowserScreen(
                     currentUrl = targetUrl,
                     showSpeedDial = false,
                     isLoading = true,
-                    detectedMediaUrl = detectDownloadablePageUrl(targetUrl)
+                    detectedMediaUrl = detectDownloadablePageUrl(targetUrl),
+                    sniffedMediaUrl = null
                 )
             }
             webViewRef?.loadUrl(targetUrl)
         }
     }
 
-    BackHandler(enabled = !browserState.showSpeedDial) {
+    BackHandler(enabled = isActive && !browserState.showSpeedDial) {
         val wv = webViewRef
         if (wv != null && wv.canGoBack()) {
             wv.goBack()
         } else {
-            onStateChange { it.copy(showSpeedDial = true, detectedMediaUrl = null) }
+            onStateChange { it.copy(showSpeedDial = true, detectedMediaUrl = null, sniffedMediaUrl = null) }
+        }
+    }
+
+    LaunchedEffect(isActive, browserState.showSpeedDial) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        val shouldShowWeb = isActive && !browserState.showSpeedDial
+        wv.visibility = if (shouldShowWeb) android.view.View.VISIBLE else android.view.View.GONE
+        if (isActive) {
+            wv.onResume()
+            wv.invalidate()
+            if (!browserState.showSpeedDial && wv.url.isNullOrBlank() && browserState.currentUrl.isNotBlank()) {
+                wv.loadUrl(browserState.currentUrl)
+            }
+        } else {
+            wv.onPause()
         }
     }
 
@@ -216,150 +274,194 @@ fun ExploreBrowserScreen(
             .testTag("explore_screen")
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Compact browser address & controls bar
-            Surface(
-                color = CharcoalSurface,
-                tonalElevation = 2.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+            // Keep slot 0 fixed as a Box so AndroidView in slot 1 never moves in the Compose tree
+            Box(modifier = Modifier.fillMaxWidth()) {
+                if (isActive) {
+                    Surface(
+                        color = CharcoalSurface,
+                        tonalElevation = 2.dp,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        IconButton(
-                            onClick = {
-                                if (!browserState.showSpeedDial && webViewRef?.canGoBack() == true) {
-                                    webViewRef?.goBack()
-                                } else {
-                                    onStateChange { it.copy(showSpeedDial = true, detectedMediaUrl = null) }
-                                }
-                            },
-                            enabled = !browserState.showSpeedDial,
-                            modifier = Modifier.testTag("browser_back_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = stringResource(R.string.browser_back),
-                                tint = if (!browserState.showSpeedDial) MaterialTheme.colorScheme.onSurface
-                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-
-                        if (!browserState.showSpeedDial && browserState.canGoForward) {
-                            IconButton(
-                                onClick = { webViewRef?.goForward() },
-                                modifier = Modifier.testTag("browser_forward_btn")
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                                    contentDescription = stringResource(R.string.browser_forward),
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
+                                IconButton(
+                                    onClick = {
+                                        if (!browserState.showSpeedDial && webViewRef?.canGoBack() == true) {
+                                            webViewRef?.goBack()
+                                        } else {
+                                            onStateChange {
+                                                it.copy(
+                                                    showSpeedDial = true,
+                                                    detectedMediaUrl = null,
+                                                    sniffedMediaUrl = null
+                                                )
+                                            }
+                                        }
+                                    },
+                                    enabled = !browserState.showSpeedDial,
+                                    modifier = Modifier.testTag("browser_back_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = stringResource(R.string.browser_back),
+                                        tint = if (!browserState.showSpeedDial) MaterialTheme.colorScheme.onSurface
+                                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
 
-                        OutlinedTextField(
-                            value = addressDraft,
-                            onValueChange = { addressDraft = it },
-                            placeholder = {
-                                Text(
-                                    text = stringResource(R.string.browser_address_hint),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            singleLine = true,
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            },
-                            trailingIcon = {
-                                if (addressDraft.isNotBlank()) {
-                                    IconButton(onClick = { addressDraft = "" }) {
+                                if (!browserState.showSpeedDial && browserState.canGoForward) {
+                                    IconButton(
+                                        onClick = { webViewRef?.goForward() },
+                                        modifier = Modifier.testTag("browser_forward_btn")
+                                    ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = stringResource(R.string.action_close),
-                                            modifier = Modifier.size(16.dp)
+                                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                            contentDescription = stringResource(R.string.browser_forward),
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
                                 }
-                            },
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                            keyboardActions = KeyboardActions(onGo = { navigateToInput(addressDraft) }),
-                            shape = RoundedCornerShape(14.dp),
-                            textStyle = MaterialTheme.typography.bodySmall,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = CrimsonCore,
-                                unfocusedBorderColor = HairlineBorder,
-                                focusedContainerColor = ElevatedSlate,
-                                unfocusedContainerColor = ElevatedSlate
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("browser_address_input")
-                        )
 
-                        if (!browserState.showSpeedDial) {
-                            IconButton(
-                                onClick = {
-                                    if (browserState.isLoading) webViewRef?.stopLoading()
-                                    else webViewRef?.reload()
-                                },
-                                modifier = Modifier.testTag("browser_reload_btn")
-                            ) {
-                                Icon(
-                                    imageVector = if (browserState.isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
-                                    contentDescription = stringResource(R.string.browser_reload),
-                                    modifier = Modifier.size(20.dp)
+                                OutlinedTextField(
+                                    value = addressDraft,
+                                    onValueChange = { addressDraft = it },
+                                    placeholder = {
+                                        Text(
+                                            text = stringResource(R.string.browser_address_hint),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    singleLine = true,
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Search,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        if (addressDraft.isNotBlank()) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                IconButton(
+                                                    onClick = { navigateToInput(addressDraft) },
+                                                    modifier = Modifier.testTag("browser_go_btn")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                                                        contentDescription = stringResource(R.string.browser_go),
+                                                        tint = CrimsonCore,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                                IconButton(onClick = { addressDraft = "" }) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Close,
+                                                        contentDescription = stringResource(R.string.action_close),
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                    keyboardActions = KeyboardActions(onGo = { navigateToInput(addressDraft) }),
+                                    shape = RoundedCornerShape(14.dp),
+                                    textStyle = MaterialTheme.typography.bodySmall,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = CrimsonCore,
+                                        unfocusedBorderColor = HairlineBorder,
+                                        focusedContainerColor = ElevatedSlate,
+                                        unfocusedContainerColor = ElevatedSlate
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("browser_address_input")
+                                )
+
+                                if (!browserState.showSpeedDial) {
+                                    IconButton(
+                                        onClick = {
+                                            if (isCurrentBookmarked) {
+                                                onRemoveBookmark(browserState.currentUrl)
+                                            } else {
+                                                onAddBookmark(browserState.pageTitle, browserState.currentUrl)
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("browser_bookmark_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isCurrentBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                            contentDescription = stringResource(
+                                                if (isCurrentBookmarked) R.string.browser_bookmark_remove
+                                                else R.string.browser_bookmark_add
+                                            ),
+                                            tint = if (isCurrentBookmarked) Color(0xFFFFCA28) else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+
+                                    IconButton(
+                                        onClick = {
+                                            if (browserState.isLoading) webViewRef?.stopLoading()
+                                            else webViewRef?.reload()
+                                        },
+                                        modifier = Modifier.testTag("browser_reload_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (browserState.isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                                            contentDescription = stringResource(R.string.browser_reload),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        onStateChange {
+                                            it.copy(
+                                                showSpeedDial = !it.showSpeedDial,
+                                                detectedMediaUrl = if (!it.showSpeedDial) null else detectDownloadablePageUrl(it.currentUrl)
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("browser_speed_dial_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Apps,
+                                        contentDescription = stringResource(R.string.browser_speed_dial),
+                                        tint = if (browserState.showSpeedDial) CrimsonCore else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+
+                            if (!browserState.showSpeedDial && browserState.isLoading) {
+                                LinearProgressIndicator(
+                                    progress = { (browserState.progress / 100f).coerceIn(0.05f, 1f) },
+                                    color = CrimsonCore,
+                                    trackColor = ElevatedSlate,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(2.dp)
                                 )
                             }
                         }
-
-                        IconButton(
-                            onClick = {
-                                onStateChange {
-                                    it.copy(
-                                        showSpeedDial = !it.showSpeedDial,
-                                        detectedMediaUrl = if (!it.showSpeedDial) null else detectDownloadablePageUrl(it.currentUrl)
-                                    )
-                                }
-                            },
-                            modifier = Modifier.testTag("browser_speed_dial_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Apps,
-                                contentDescription = stringResource(R.string.browser_speed_dial),
-                                tint = if (browserState.showSpeedDial) CrimsonCore else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-
-                    if (!browserState.showSpeedDial && browserState.isLoading) {
-                        LinearProgressIndicator(
-                            progress = { (browserState.progress / 100f).coerceIn(0.05f, 1f) },
-                            color = CrimsonCore,
-                            trackColor = ElevatedSlate,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.dp)
-                        )
                     }
                 }
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                // Keep WebView mounted once opened so back/forward history survives speed-dial toggle
+                // Keep WebView mounted once opened so back/forward history and GPU surface survive tab switches
                 AndroidView(
                     factory = { ctx ->
                         WebView(ctx).apply {
@@ -367,14 +469,37 @@ fun ExploreBrowserScreen(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
+                            setBackgroundColor(android.graphics.Color.parseColor("#0E0F13"))
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.javaScriptCanOpenWindowsAutomatically = true
+                            settings.setSupportMultipleWindows(false)
                             settings.mediaPlaybackRequiresUserGesture = true
                             settings.loadWithOverviewMode = true
                             settings.useWideViewPort = true
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            settings.userAgentString = settings.userAgentString.replace("; wv", "")
+
+                            setDownloadListener { url, _, _, mimetype, _ ->
+                                val lower = url.lowercase(Locale.ROOT)
+                                val isMediaMime = mimetype?.startsWith("video/") == true ||
+                                    mimetype?.startsWith("audio/") == true
+                                if (isMediaMime || isSniffedMediaUrl(lower)) {
+                                    post {
+                                        onStateChange {
+                                            it.copy(
+                                                detectedMediaUrl = url,
+                                                sniffedMediaUrl = url
+                                            )
+                                        }
+                                        onAnalyzeMedia()
+                                    }
+                                }
+                            }
 
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -402,6 +527,22 @@ fun ExploreBrowserScreen(
                                     return !(url.startsWith("http://") || url.startsWith("https://"))
                                 }
 
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val reqUrl = request?.url?.toString()
+                                    if (reqUrl != null && isSniffedMediaUrl(reqUrl)) {
+                                        post {
+                                            onStateChange { prev ->
+                                                if (prev.sniffedMediaUrl == reqUrl) prev
+                                                else prev.copy(sniffedMediaUrl = reqUrl)
+                                            }
+                                        }
+                                    }
+                                    return null
+                                }
+
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     if (!url.isNullOrBlank()) {
                                         onStateChange {
@@ -410,7 +551,8 @@ fun ExploreBrowserScreen(
                                                 isLoading = true,
                                                 canGoBack = view?.canGoBack() == true,
                                                 canGoForward = view?.canGoForward() == true,
-                                                detectedMediaUrl = detectDownloadablePageUrl(url)
+                                                detectedMediaUrl = detectDownloadablePageUrl(url),
+                                                sniffedMediaUrl = null
                                             )
                                         }
                                     }
@@ -436,28 +578,45 @@ fun ExploreBrowserScreen(
                                     url: String?,
                                     isReload: Boolean
                                 ) {
-                                    // Single-page apps like m.youtube.com update URL via history.pushState
                                     if (!url.isNullOrBlank()) {
                                         onStateChange {
                                             it.copy(
                                                 currentUrl = url,
                                                 canGoBack = view?.canGoBack() == true,
                                                 canGoForward = view?.canGoForward() == true,
-                                                detectedMediaUrl = detectDownloadablePageUrl(url)
+                                                detectedMediaUrl = detectDownloadablePageUrl(url),
+                                                sniffedMediaUrl = if (url == it.currentUrl) it.sniffedMediaUrl else null
                                             )
                                         }
                                     }
                                 }
                             }
                             webViewRef = this
+                            if (!browserState.showSpeedDial && browserState.currentUrl.isNotBlank()) {
+                                loadUrl(browserState.currentUrl)
+                            }
                         }
                     },
-                    update = { /* navigation handled imperatively */ },
+                    update = { wv ->
+                        val shouldShowWeb = isActive && !browserState.showSpeedDial
+                        val targetVis = if (shouldShowWeb) android.view.View.VISIBLE else android.view.View.GONE
+                        if (wv.visibility != targetVis) {
+                            wv.visibility = targetVis
+                        }
+                        if (shouldShowWeb) {
+                            wv.onResume()
+                            if (wv.url.isNullOrBlank() && browserState.currentUrl.isNotBlank()) {
+                                wv.loadUrl(browserState.currentUrl)
+                            }
+                        } else if (!isActive) {
+                            wv.onPause()
+                        }
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Speed Dial Overlay
-                if (browserState.showSpeedDial) {
+                // Speed Dial & Bookmarks Overlay
+                if (isActive && browserState.showSpeedDial) {
                     Surface(
                         color = ObsidianBg,
                         modifier = Modifier.fillMaxSize()
@@ -465,8 +624,8 @@ fun ExploreBrowserScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 16.dp, vertical = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
@@ -479,6 +638,104 @@ fun ExploreBrowserScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                            }
+
+                            // User's Custom Saved Sites ("Mis sitios guardados")
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Bookmark,
+                                            contentDescription = null,
+                                            tint = CrimsonCore,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.browser_my_sites),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { showAddBookmarkDialog = true },
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, CrimsonCore.copy(alpha = 0.6f)),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("browser_add_site_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = null,
+                                            tint = CrimsonCore,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = stringResource(R.string.browser_add_site),
+                                            color = CrimsonCore,
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
+                                    }
+                                }
+
+                                if (bookmarks.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        bookmarks.forEach { bookmark ->
+                                            Surface(
+                                                color = CharcoalSurface,
+                                                shape = RoundedCornerShape(12.dp),
+                                                border = BorderStroke(1.dp, HairlineBorder),
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .clickable { navigateToInput(bookmark.url) }
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.padding(start = 12.dp, end = 2.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Public,
+                                                        contentDescription = null,
+                                                        tint = CrimsonCore,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = bookmark.title,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    IconButton(onClick = { onRemoveBookmark(bookmark.url) }) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Close,
+                                                            contentDescription = stringResource(R.string.browser_bookmark_remove),
+                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             LazyVerticalGrid(
@@ -543,8 +800,8 @@ fun ExploreBrowserScreen(
         }
 
         // Snaptube-style Floating Media Download Pill when inside browser
-        if (!browserState.showSpeedDial) {
-            val detected = browserState.detectedMediaUrl != null
+        if (isActive && !browserState.showSpeedDial) {
+            val detected = browserState.detectedMediaUrl != null || browserState.sniffedMediaUrl != null
             val pulseTransition = rememberInfiniteTransition(label = "dl_pill_pulse")
             val scale by pulseTransition.animateFloat(
                 initialValue = 1f,
@@ -595,6 +852,71 @@ fun ExploreBrowserScreen(
             )
         }
     }
+
+    if (showAddBookmarkDialog) {
+        AddBookmarkDialog(
+            onSave = { title, url ->
+                showAddBookmarkDialog = false
+                onAddBookmark(title, url)
+            },
+            onDismiss = { showAddBookmarkDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun AddBookmarkDialog(
+    onSave: (title: String, url: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CharcoalSurface,
+        title = { Text(stringResource(R.string.browser_add_site)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text(stringResource(R.string.browser_site_title_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text(stringResource(R.string.browser_site_url_hint)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        if (url.isNotBlank()) onSave(title.ifBlank { url }, url)
+                    }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(title.ifBlank { url }, url) },
+                enabled = url.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = CrimsonCore, contentColor = Color.White),
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text(stringResource(R.string.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        }
+    )
 }
 
 private fun resolveBrowserInput(input: String): String {
@@ -602,11 +924,28 @@ private fun resolveBrowserInput(input: String): String {
     if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
         return trimmed
     }
-    if (!trimmed.contains(' ') && trimmed.contains('.')) {
+    if (!trimmed.contains(' ') && (trimmed.contains('.') || trimmed.startsWith("localhost"))) {
         return "https://$trimmed"
     }
     val encoded = URLEncoder.encode(trimmed, "UTF-8")
-    return "https://m.youtube.com/results?search_query=$encoded"
+    return "https://www.google.com/search?q=$encoded"
+}
+
+private fun isSniffedMediaUrl(rawUrl: String): Boolean {
+    val lower = rawUrl.lowercase(Locale.ROOT)
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+    val path = lower.substringBefore('?').substringBefore('#')
+    if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".vtt") ||
+        path.endsWith(".srt") || path.endsWith(".jpg") || path.endsWith(".png") || path.endsWith(".webp")
+    ) {
+        return false
+    }
+    if (path.endsWith(".mp4") || path.endsWith(".m3u8") || path.endsWith(".mpd") ||
+        path.endsWith(".webm") || path.endsWith(".mp3") || path.endsWith(".m4a")
+    ) {
+        return true
+    }
+    return lower.contains("mime=video") || lower.contains("mime%3dvideo")
 }
 
 internal fun detectDownloadablePageUrl(rawUrl: String): String? {
@@ -626,6 +965,16 @@ internal fun detectDownloadablePageUrl(rawUrl: String): String? {
     if (host.contains("instagram.com") && (path.contains("/reel/") || path.contains("/p/") || path.contains("/tv/"))) return rawUrl
     if (host.contains("facebook.com") && (path.contains("/watch") || path.contains("/reel") || path.contains("/videos") || query.contains("v="))) return rawUrl
     if ((host.contains("x.com") || host.contains("twitter.com")) && path.contains("/status/")) return rawUrl
+    if (host.contains("twitch.tv") && (path.contains("/videos/") || path.contains("/clip/") || host.startsWith("clips."))) return rawUrl
+    if (host.contains("reddit.com") && path.contains("/comments/")) return rawUrl
+    if (host.contains("pinterest.") && path.contains("/pin/")) return rawUrl
+    if (host.contains("rumble.com") && path.endsWith(".html")) return rawUrl
+    if (host.contains("odysee.com") && path.count { it == '/' } >= 2) return rawUrl
+    if (host.contains("bilibili.com") && path.contains("/video/")) return rawUrl
+    if (host.contains("streamable.com") && path.length > 3) return rawUrl
+    if (host.contains("bandcamp.com") && (path.contains("/track/") || path.contains("/album/"))) return rawUrl
+    if (host.contains("kick.com") && (path.contains("/video/") || query.contains("clip="))) return rawUrl
+    if (host.contains("vk.com") && (path.contains("video") || query.contains("z=video"))) return rawUrl
     if (host.contains("soundcloud.com") && path.count { it == '/' } >= 2) return rawUrl
     if (host.contains("vimeo.com") && path.trim('/').all { it.isDigit() } && path.length > 2) return rawUrl
     if (host.contains("dailymotion.com") && path.contains("/video/")) return rawUrl

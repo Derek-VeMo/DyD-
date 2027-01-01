@@ -47,9 +47,9 @@ class ParallelRangeDownloader(
     }
 ) {
     private companion object {
-        const val BUFFER_SIZE = 256 * 1024
+        const val BUFFER_SIZE = 128 * 1024
         const val FREE_SPACE_MARGIN_BYTES = 6L * 1024L * 1024L
-        const val PROGRESS_REPORT_INTERVAL_MS = 280L
+        const val PROGRESS_REPORT_INTERVAL_MS = 180L
     }
 
     suspend fun downloadPlan(
@@ -120,7 +120,7 @@ class ParallelRangeDownloader(
                         finalFile = audioTarget!!,
                         stateFile = stateFile,
                         chunkSizeBytes = chunkSizeBytes,
-                        maxConnections = connectionsPerTrack.coerceAtMost(3),
+                        maxConnections = connectionsPerTrack.coerceAtMost(2),
                         tracker = tracker,
                         emitProgress = emitProgress
                     )

@@ -11,8 +11,11 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import com.example.data.model.AppSettings
 import com.example.data.model.AudioCodecPreference
+import com.example.data.model.BrowserBookmark
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Context.pulsoDataStore: DataStore<Preferences> by preferencesDataStore(name = "pulso_settings")
 
@@ -29,10 +32,36 @@ class SettingsDataStore(private val context: Context) {
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
         val GITHUB_REPO = stringPreferencesKey("github_repo")
         val GITHUB_TOKEN = stringPreferencesKey("github_token")
+        val BROWSER_BOOKMARKS = stringPreferencesKey("browser_bookmarks")
     }
 
     val settingsFlow: Flow<AppSettings> = context.pulsoDataStore.data.map { prefs ->
         readSettings(prefs)
+    }
+
+    val bookmarksFlow: Flow<List<BrowserBookmark>> = context.pulsoDataStore.data.map { prefs ->
+        decodeBookmarks(prefs[Keys.BROWSER_BOOKMARKS])
+    }
+
+    suspend fun addBookmark(title: String, url: String) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank()) return
+        val cleanTitle = title.trim().ifBlank { cleanUrl }
+        context.pulsoDataStore.edit { prefs ->
+            val current = decodeBookmarks(prefs[Keys.BROWSER_BOOKMARKS]).toMutableList()
+            current.removeAll { it.url.equals(cleanUrl, ignoreCase = true) }
+            current.add(0, BrowserBookmark(title = cleanTitle, url = cleanUrl))
+            prefs[Keys.BROWSER_BOOKMARKS] = encodeBookmarks(current.take(24))
+        }
+    }
+
+    suspend fun removeBookmark(url: String) {
+        context.pulsoDataStore.edit { prefs ->
+            val current = decodeBookmarks(prefs[Keys.BROWSER_BOOKMARKS]).filterNot {
+                it.url.equals(url.trim(), ignoreCase = true)
+            }
+            prefs[Keys.BROWSER_BOOKMARKS] = encodeBookmarks(current)
+        }
     }
 
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -67,5 +96,35 @@ class SettingsDataStore(private val context: Context) {
             githubRepo = prefs[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
             githubToken = prefs[Keys.GITHUB_TOKEN] ?: ""
         )
+    }
+
+    private fun decodeBookmarks(raw: String?): List<BrowserBookmark> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val u = obj.optString("url").trim()
+                    val t = obj.optString("title").trim().ifBlank { u }
+                    if (u.startsWith("http://") || u.startsWith("https://")) {
+                        add(BrowserBookmark(title = t, url = u))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeBookmarks(items: List<BrowserBookmark>): String {
+        val arr = JSONArray()
+        items.forEach { item ->
+            arr.put(
+                JSONObject().apply {
+                    put("title", item.title)
+                    put("url", item.url)
+                }
+            )
+        }
+        return arr.toString()
     }
 }

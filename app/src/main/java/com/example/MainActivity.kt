@@ -89,6 +89,11 @@ import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.style.TextOverflow
 import com.example.data.model.DownloadStatus
 import com.example.ui.components.ClipboardBanner
@@ -196,6 +201,7 @@ private fun PulsoRoot(viewModel: MainViewModel) {
     val liveProgressInfo by viewModel.liveProgressInfo.collectAsStateWithLifecycle()
     val clipboardPrompt by viewModel.clipboardPrompt.collectAsStateWithLifecycle()
     val browserState by viewModel.browserState.collectAsStateWithLifecycle()
+    val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
     val tempCacheBytes by viewModel.tempCacheBytes.collectAsStateWithLifecycle()
 
     val activeQueueCount = remember(tasks) {
@@ -225,7 +231,22 @@ private fun PulsoRoot(viewModel: MainViewModel) {
 
     LaunchedEffect(Unit) {
         viewModel.events.collectLatest { message ->
-            snackbarHostState.showSnackbar(message)
+            val isBrowserStart = message.contains("navegador", ignoreCase = true)
+            val result = snackbarHostState.showSnackbar(
+                message = message,
+                actionLabel = if (isBrowserStart) "Ver cola" else null,
+                duration = SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed && isBrowserStart) {
+                viewModel.selectTab(AppTab.QUEUE)
+            }
+        }
+    }
+
+    var exploreMounted by remember { mutableStateOf(selectedTab == AppTab.EXPLORE) }
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == AppTab.EXPLORE) {
+            exploreMounted = true
         }
     }
 
@@ -430,67 +451,82 @@ private fun PulsoRoot(viewModel: MainViewModel) {
                         )
 
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                            when (selectedTab) {
-                                AppTab.HOME -> HomeScreen(
-                                    urlInput = urlInput,
-                                    isAnalyzing = isAnalyzing,
-                                    engineStatus = engineStatus,
-                                    recentTasks = tasks,
-                                    onUrlChange = viewModel::updateUrlInput,
-                                    onAnalyzeClick = viewModel::analyzeCurrentUrl,
-                                    onOpenQuickMp3 = viewModel::openQuickMp3Dialog,
-                                    onOpenExplore = { viewModel.selectTab(AppTab.EXPLORE) },
-                                    onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
-                                    onOpenQueue = { viewModel.selectTab(AppTab.QUEUE) },
-                                    onCancelTask = viewModel::cancelTask,
-                                    onPauseTask = viewModel::pauseTask,
-                                    onResumeTask = viewModel::resumeTask,
-                                    onRetryTask = viewModel::retryTask,
-                                    onDeleteTask = viewModel::deleteTask,
-                                    onOpenTask = openTask,
-                                    onShareTask = shareTask,
-                                    liveProgressInfo = liveProgressInfo,
-                                    prefetchState = prefetchState
-                                )
-                                AppTab.EXPLORE -> ExploreBrowserScreen(
+                            if (exploreMounted) {
+                                ExploreBrowserScreen(
+                                    isActive = isExplore,
                                     browserState = browserState,
+                                    bookmarks = bookmarks,
                                     isAnalyzing = isAnalyzing,
                                     onStateChange = viewModel::updateBrowserState,
-                                    onAnalyzeMedia = viewModel::analyzeBrowserDetectedMedia
+                                    onAnalyzeMedia = viewModel::analyzeBrowserDetectedMedia,
+                                    onAddBookmark = viewModel::addBrowserBookmark,
+                                    onRemoveBookmark = viewModel::removeBrowserBookmark
                                 )
-                                AppTab.QUEUE -> QueueScreen(
-                                    tasks = tasks,
-                                    onCancelTask = viewModel::cancelTask,
-                                    onPauseTask = viewModel::pauseTask,
-                                    onResumeTask = viewModel::resumeTask,
-                                    onRetryTask = viewModel::retryTask,
-                                    onDeleteTask = viewModel::deleteTask,
-                                    onOpenTask = openTask,
-                                    onShareTask = shareTask,
-                                    liveProgressInfo = liveProgressInfo
-                                )
-                                AppTab.LIBRARY -> LibraryScreen(
-                                    tasks = tasks,
-                                    tempCacheBytes = tempCacheBytes,
-                                    onClearTempCache = viewModel::clearTempCache,
-                                    onDeleteTask = viewModel::deleteTask,
-                                    onOpenTask = openTask,
-                                    onShareTask = shareTask
-                                )
-                                AppTab.SETTINGS -> SettingsScreen(
-                                    settings = settings,
-                                    engineStatus = engineStatus,
-                                    rulesStatus = rulesStatus,
-                                    isUpdatingEngine = isUpdatingEngine,
-                                    isUpdatingRules = isUpdatingRules,
-                                    tempCacheBytes = tempCacheBytes,
-                                    onClearTempCache = viewModel::clearTempCache,
-                                    onUpdateSettings = viewModel::updateSettings,
-                                    onReinitEngine = viewModel::reinitEngine,
-                                    onUpdateEngine = viewModel::updateEngine,
-                                    onRefreshRules = viewModel::refreshRules,
-                                    onCheckUpdates = { repo, token -> viewModel.checkForUpdates(repo, token) }
-                                )
+                            }
+
+                            if (!isExplore) {
+                                Surface(
+                                    color = ObsidianBg,
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    when (selectedTab) {
+                                        AppTab.HOME -> HomeScreen(
+                                            urlInput = urlInput,
+                                            isAnalyzing = isAnalyzing,
+                                            engineStatus = engineStatus,
+                                            recentTasks = tasks,
+                                            onUrlChange = viewModel::updateUrlInput,
+                                            onAnalyzeClick = viewModel::analyzeCurrentUrl,
+                                            onOpenQuickMp3 = viewModel::openQuickMp3Dialog,
+                                            onOpenExplore = { viewModel.selectTab(AppTab.EXPLORE) },
+                                            onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
+                                            onOpenQueue = { viewModel.selectTab(AppTab.QUEUE) },
+                                            onCancelTask = viewModel::cancelTask,
+                                            onPauseTask = viewModel::pauseTask,
+                                            onResumeTask = viewModel::resumeTask,
+                                            onRetryTask = viewModel::retryTask,
+                                            onDeleteTask = viewModel::deleteTask,
+                                            onOpenTask = openTask,
+                                            onShareTask = shareTask,
+                                            liveProgressInfo = liveProgressInfo,
+                                            prefetchState = prefetchState
+                                        )
+                                        AppTab.EXPLORE -> Unit
+                                        AppTab.QUEUE -> QueueScreen(
+                                            tasks = tasks,
+                                            onCancelTask = viewModel::cancelTask,
+                                            onPauseTask = viewModel::pauseTask,
+                                            onResumeTask = viewModel::resumeTask,
+                                            onRetryTask = viewModel::retryTask,
+                                            onDeleteTask = viewModel::deleteTask,
+                                            onOpenTask = openTask,
+                                            onShareTask = shareTask,
+                                            liveProgressInfo = liveProgressInfo
+                                        )
+                                        AppTab.LIBRARY -> LibraryScreen(
+                                            tasks = tasks,
+                                            tempCacheBytes = tempCacheBytes,
+                                            onClearTempCache = viewModel::clearTempCache,
+                                            onDeleteTask = viewModel::deleteTask,
+                                            onOpenTask = openTask,
+                                            onShareTask = shareTask
+                                        )
+                                        AppTab.SETTINGS -> SettingsScreen(
+                                            settings = settings,
+                                            engineStatus = engineStatus,
+                                            rulesStatus = rulesStatus,
+                                            isUpdatingEngine = isUpdatingEngine,
+                                            isUpdatingRules = isUpdatingRules,
+                                            tempCacheBytes = tempCacheBytes,
+                                            onClearTempCache = viewModel::clearTempCache,
+                                            onUpdateSettings = viewModel::updateSettings,
+                                            onReinitEngine = viewModel::reinitEngine,
+                                            onUpdateEngine = viewModel::updateEngine,
+                                            onRefreshRules = viewModel::refreshRules,
+                                            onCheckUpdates = { repo, token -> viewModel.checkForUpdates(repo, token) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

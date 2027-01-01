@@ -160,7 +160,7 @@ class CombinedProgressTracker(
         val expected = total.get()
 
         val dtMs = now - lastSampleMs.get()
-        if (dtMs >= 400L) {
+        if (dtMs >= 250L) {
             val prevBytes = lastSampleBytes.get()
             val instantSpeed = ((done - prevBytes).coerceAtLeast(0L) * 1000.0) / dtMs.toDouble()
             smoothedSpeed = if (smoothedSpeed <= 0.0) {
